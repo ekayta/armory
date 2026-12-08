@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-15-intel # Muss Apple Silicon (arm64) sein wegen base/tools/bin/macos/amake
+    runs-on: macos-15-intel # Startet sofort ohne Warteschlange
 
     steps:
       - name: Quellcode & Submodules laden
@@ -13,9 +13,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: iOS-Projekt im Ordner paint generieren
+      - name: amake für Intel-Mac bauen (falls arm64) & iOS-Projekt generieren
         run: |
-          chmod +x base/make
+          # Prüfen, ob amake aus dem Quellcode kompiliert werden muss
+          AMAKE_SRC=$(find base -name "amake.c" | head -n 1)
+          if [ -n "$AMAKE_SRC" ]; then
+            echo "Kompiliere amake aus $AMAKE_SRC für aktuelle CPU..."
+            clang -O2 "$AMAKE_SRC" -o base/tools/bin/macos/amake
+          fi
+          
+          chmod +x base/make base/tools/bin/macos/amake
           cd paint
           ../base/make --target ios
 
