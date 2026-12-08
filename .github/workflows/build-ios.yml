@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-15-intel # Startet sofort ohne Warteschlange
+    runs-on: macos-15 # Startet sofort ohne Warteschlange
 
     steps:
       - name: Quellcode & Submodules laden
