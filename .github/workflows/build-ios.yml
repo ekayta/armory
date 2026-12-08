@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-latest # Muss Apple Silicon (arm64) sein wegen base/tools/bin/macos/amake
+    runs-on: macos-14 # Muss Apple Silicon (arm64) sein wegen base/tools/bin/macos/amake
 
     steps:
       - name: Quellcode & Submodules laden
