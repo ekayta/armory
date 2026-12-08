@@ -5,7 +5,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-15-intel
+    runs-on: macos-latest # Muss Apple Silicon (arm64) sein wegen base/tools/bin/macos/amake
 
     steps:
       - name: Quellcode & Submodules laden
@@ -13,31 +13,16 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Prüfen wo base/make liegt & iOS-Projekt generieren
+      - name: iOS-Projekt im Ordner paint generieren
         run: |
-          # Zeigt die Ordnerstruktur zur Kontrolle
-          ls -la
-          
-          # Falls wir im Unterordner (z.B. armorpaint) starten oder im Hauptordner:
-          if [ -d "armorpaint" ] && [ -f "base/make" ]; then
-            cd armorpaint
-            chmod +x ../base/make
-            ../base/make --target ios
-          elif [ -f "../base/make" ]; then
-            chmod +x ../base/make
-            ../base/make --target ios
-          elif [ -f "./base/make" ]; then
-            chmod +x ./base/make
-            ./base/make --target ios
-          else
-            echo "Suche make-Datei..."
-            find . -maxdepth 3 -name "make"
-            exit 1
-          fi
+          chmod +x base/make
+          cd paint
+          ../base/make --target ios
 
       - name: ArmorPaint.xcodeproj mit Xcode kompilieren (ohne Signatur)
         run: |
-          XCODEPROJ=$(find . -maxdepth 4 -name "ArmorPaint.xcodeproj" | head -n 1)
+          cd paint
+          XCODEPROJ=$(find . -maxdepth 3 -name "ArmorPaint.xcodeproj" | head -n 1)
           echo "Gefundenes Xcode-Projekt: $XCODEPROJ"
           
           xcodebuild \
@@ -52,7 +37,7 @@ jobs:
 
       - name: .app in installierbare .ipa verpacken
         run: |
-          APP_PATH=$(find build_output -name "*.app" | head -n 1)
+          APP_PATH=$(find paint/build_output -name "*.app" | head -n 1)
           echo "Gefundene App: $APP_PATH"
           mkdir -p Payload
           cp -r "$APP_PATH" Payload/
