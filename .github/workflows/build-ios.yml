@@ -1,0 +1,66 @@
+name: Build ArmorPaint iOS IPA
+
+on:
+  workflow_dispatch: # Startet nur manuell per Klick
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Quellcode & Submodules laden
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Prüfen wo base/make liegt & iOS-Projekt generieren
+        run: |
+          # Zeigt die Ordnerstruktur zur Kontrolle
+          ls -la
+          
+          # Falls wir im Unterordner (z.B. armorpaint) starten oder im Hauptordner:
+          if [ -d "armorpaint" ] && [ -f "base/make" ]; then
+            cd armorpaint
+            chmod +x ../base/make
+            ../base/make --target ios
+          elif [ -f "../base/make" ]; then
+            chmod +x ../base/make
+            ../base/make --target ios
+          elif [ -f "./base/make" ]; then
+            chmod +x ./base/make
+            ./base/make --target ios
+          else
+            echo "Suche make-Datei..."
+            find . -maxdepth 3 -name "make"
+            exit 1
+          fi
+
+      - name: ArmorPaint.xcodeproj mit Xcode kompilieren (ohne Signatur)
+        run: |
+          XCODEPROJ=$(find . -maxdepth 4 -name "ArmorPaint.xcodeproj" | head -n 1)
+          echo "Gefundenes Xcode-Projekt: $XCODEPROJ"
+          
+          xcodebuild \
+            -project "$XCODEPROJ" \
+            -scheme "ArmorPaint" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build_output \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: .app in installierbare .ipa verpacken
+        run: |
+          APP_PATH=$(find build_output -name "*.app" | head -n 1)
+          echo "Gefundene App: $APP_PATH"
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r ArmorPaint-iOS.ipa Payload
+
+      - name: Fertige IPA zum Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArmorPaint-iOS-IPA
+          path: ArmorPaint-iOS.ipa
+          
