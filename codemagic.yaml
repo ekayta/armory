@@ -1,0 +1,34 @@
+workflows:
+  ios-ipa-build:
+    name: Build ArmorPaint iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    scripts:
+      - name: Submodules laden & iOS-Projekt generieren
+        script: |
+          git submodule update --init --recursive
+          chmod +x base/make
+          cd paint
+          ../base/make --target ios
+      - name: Xcode Build ohne Signatur
+        script: |
+          cd paint
+          XCODEPROJ=$(find . -maxdepth 3 -name "ArmorPaint.xcodeproj" | head -n 1)
+          xcodebuild \
+            -project "$XCODEPROJ" \
+            -scheme "ArmorPaint" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build_output \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+      - name: In .ipa verpacken
+        script: |
+          APP_PATH=$(find paint/build_output -name "*.app" | head -n 1)
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r ArmorPaint-iOS.ipa Payload
+    artifacts:
+      - ArmorPaint-iOS.ipa
+      
