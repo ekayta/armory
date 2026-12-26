@@ -204,7 +204,6 @@ typedef struct config {
 	i32                  camera_controls; // Orbit, rotate, fly
 	char                *server;
 	i32                  viewport_mode;
-	i32                  pathtrace_mode;
 	i32                  pathtrace_frames;
 	bool                 pressure_radius; // Pen pressure controls
 	f32                  pressure_sensitivity;
@@ -233,6 +232,7 @@ typedef struct config {
 	bool                 large_asset_previews;
 	bool                 tooltips;
 	i32                  node_value_decimals;
+	bool                 native_file_dialog;
 } config_t;
 
 typedef struct slot_material {
@@ -332,6 +332,7 @@ typedef struct context {
 	split_type_t                split_by;
 	f64                         select_time;
 	viewport_mode_t             viewport_mode;
+	pathtrace_mode_t            pathtrace_mode;
 	void                       *viewport_shader;
 	gpu_texture_t              *viewport_texture;
 	bool                        hscale_was_changed;
@@ -339,6 +340,8 @@ typedef struct context {
 	i32                         export_mesh_index;
 	bool                        pack_assets_on_export;
 	bool                        export_mesh_embed_textures;
+	i32                         export_flipbook_grid;
+	i32                         export_flipbook_res;
 	bool                        pack_assets_on_save;
 	vec4_t                      paint_vec;
 	f32                         last_paint_x;
@@ -611,6 +614,13 @@ typedef struct node_shader_context {
 	struct material       *material;
 } node_shader_context_t;
 
+typedef struct history_transform {
+	i32    object;
+	vec4_t loc;
+	quat_t rot;
+	vec4_t scale;
+} history_transform_t;
+
 typedef struct history_step {
 	char                        *name;
 	history_action_t             action;
@@ -634,9 +644,10 @@ typedef struct history_step {
 	i32                          swatch;
 	struct swatch_color         *swatch_color;
 	struct swatch_color_t_array *swatch_colors;
-	vec4_t                       object_loc;
-	quat_t                       object_rot;
-	vec4_t                       object_scale;
+	history_transform_t         *transforms;
+	i32                          transforms_count;
+	i32_array_t                 *select_objects; // Selected object uids, empty when deselected
+	i32                          select_active;  // Active paint object uid
 	struct mesh_data            *mesh_data;
 	struct slot_layer_t_array   *merge_layers; // Range of the layer array on the other side of a merge
 	i32_array_t                 *merge_parents;
@@ -708,12 +719,16 @@ typedef struct project {
 	f32                                          envmap_strength;
 	f32                                          envmap_angle;
 	bool                                         envmap_blur;
+	i32                                          pathtrace_mode;
+	f32                                          fog_density;
+	i32                                          fog_color;
 	struct f32_array                            *camera_world;
 	struct f32_array                            *camera_origin;
 	f32                                          camera_fov;
 	f32                                          camera_near;
 	f32                                          camera_far;
 	bool                                         camera_frustum_culling;
+	f32                                          camera_dof;
 	struct swatch_color_t_array                 *swatches;
 	struct ui_node_canvas_t_array               *brush_nodes;
 	struct buffer_t_array                       *brush_icons;
@@ -1151,17 +1166,17 @@ typedef struct ops_skin_header {
 
 typedef struct ops_skin_view {
 	ops_skin_header_t *h;
-	char               *name;
-	f32                *pos;
-	f32                *nor;
-	f32                *tex;
-	u32                *ind;
-	u16                *joints;
-	f32                *weights;
-	f32                *mats;
-	i32                *parents;        // NULL when the blob has no bone section
-	f32                *heads;
-	f32                *tails;
-	char               *bone_names;     // NULL when the blob has no NAME section
-	u32                 bone_names_len;
+	char              *name;
+	f32               *pos;
+	f32               *nor;
+	f32               *tex;
+	u32               *ind;
+	u16               *joints;
+	f32               *weights;
+	f32               *mats;
+	i32               *parents; // NULL when the blob has no bone section
+	f32               *heads;
+	f32               *tails;
+	char              *bone_names; // NULL when the blob has no NAME section
+	u32                bone_names_len;
 } ops_skin_view_t;

@@ -8,6 +8,9 @@
 #define SIM_CLOTH     2
 #define SIM_FRACTURE  3
 #define SIM_FIRE      4
+#define SIM_OCEAN     5
+#define SIM_HAIR      6
+#define SIM_FORCE     7
 
 #define SIM_SPARK_MAX    4096
 #define SIM_SPARK_FLOATS 8 // xyz, velocity, age, life
@@ -20,6 +23,9 @@ typedef struct {
 	i32              gas;
 	i32              emit_frames;
 	physics_cloth_t *cloth;
+	physics_ocean_t *ocean;
+	mesh_hair_t     *hair;
+	i32              ocean_shown_frame;
 	i32             *particle; // Per vertex
 	i32              vertex_count;
 	mesh_fracture_t *fracture;
@@ -32,6 +38,10 @@ typedef struct {
 	f32              spark_life; // Seconds
 	f32              spark_carry;
 	u32              seed;
+	vec4_t           force_vec;
+	i32              force_start;
+	i32              force_frames;
+	i32              force_mode; // 0 = Impulse, 1 = Force
 } sim_part_t;
 
 typedef struct {
@@ -82,6 +92,9 @@ static bool sim_node_type(char *type, i32 *out) {
 	       : string_equals(type, "MESH_CLOTH")    ? SIM_CLOTH
 	       : string_equals(type, "MESH_FRACTURE") ? SIM_FRACTURE
 	       : string_equals(type, "MESH_FIRE")     ? SIM_FIRE
+	       : string_equals(type, "MESH_OCEAN")    ? SIM_OCEAN
+	       : string_equals(type, "MESH_HAIR")     ? SIM_HAIR
+	       : string_equals(type, "MESH_FORCE")    ? SIM_FORCE
 	                                              : -1;
 	return *out >= 0;
 }
@@ -91,13 +104,17 @@ static bool sim_dynamic(object_t *o) {
 	return o->_->body != NULL && (shape == PHYSICS_SHAPE_BOX || shape == PHYSICS_SHAPE_SPHERE) && ops_physics_get_mass(o) > 0.0;
 }
 
+static bool sim_part_active(mesh_object_t *o) {
+	return o != NULL && ops_physics_in_stage(o->base) && (o->base->visible || nodes_mesh_is_referenced_visible(o));
+}
+
 // Changes when the world has to start over
 static u32 sim_world_key() {
 	u32 key = 2166136261u;
 	for (i32 i = 0; nodes_mesh_slots != NULL && i < nodes_mesh_slots->length; ++i) {
 		mesh_nodes_t  *slot = nodes_mesh_slots->buffer[i];
 		mesh_object_t *o    = nodes_mesh_object(slot->uid);
-		if (o == NULL || !ops_physics_in_stage(o->base)) {
+		if (!sim_part_active(o)) {
 			continue;
 		}
 		bool any = false;
@@ -106,10 +123,13 @@ static u32 sim_world_key() {
 			any = sim_node_type(((ui_node_t *)slot->canvas->nodes->buffer[j])->type, &type);
 		}
 		if (any) {
-			u32 h = nodes_mesh_hash(slot->canvas, o);
-			key   = nodes_mesh_hash_bytes(key, &slot->uid, sizeof(i32));
-			key   = nodes_mesh_hash_bytes(key, &h, sizeof(u32));
-			key   = nodes_mesh_hash_bytes(key, &o->base->transform->world, sizeof(mat4_t));
+			u32 h  = nodes_mesh_hash(slot->canvas, o);
+			i32 mi = array_index_of(g_project->_->paint_objects, o);
+			key    = nodes_mesh_hash_bytes(key, &slot->uid, sizeof(i32));
+			key    = nodes_mesh_hash_bytes(key, &h, sizeof(u32));
+			if (!sim_dynamic(o->base) && (mi < 0 || tab_timeline_mesh_keys_hash(mi) == 0)) {
+				key = nodes_mesh_hash_bytes(key, &o->base->transform->world, sizeof(mat4_t));
+			}
 		}
 	}
 	for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
@@ -134,7 +154,7 @@ static u32 sim_keys_hash() {
 	for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
 		mesh_object_t *mo     = g_project->_->paint_objects->buffer[i];
 		bool           drives = mo->base->_->body != NULL && !sim_dynamic(mo->base);
-		mesh_nodes_t  *slot   = drives ? NULL : nodes_mesh_get(mo, false);
+		mesh_nodes_t  *slot   = (!drives && sim_part_active(mo)) ? nodes_mesh_get(mo, false) : NULL;
 		for (i32 j = 0; slot != NULL && j < slot->canvas->nodes->length && !drives; ++j) {
 			i32 type;
 			drives = sim_node_type(((ui_node_t *)slot->canvas->nodes->buffer[j])->type, &type);
@@ -171,6 +191,8 @@ static void sim_world_clear() {
 	free(sim_frames);
 	for (i32 i = 0; i < sim_part_count; ++i) {
 		physics_cloth_destroy(sim_parts[i].cloth);
+		physics_ocean_destroy(sim_parts[i].ocean);
+		mesh_hair_destroy(sim_parts[i].hair);
 		free(sim_parts[i].particle);
 		mesh_fracture_destroy(sim_parts[i].fracture);
 		free(sim_parts[i].cells);
@@ -240,9 +262,21 @@ static void sim_cache_frame() {
 			f->part[i] = malloc(sizeof(f32) * 3 * c->count + 1);
 			memcpy(f->part[i], c->pos, sizeof(f32) * 3 * c->count);
 		}
+		if (sim_parts[i].ocean != NULL) {
+			physics_ocean_t *oc = sim_parts[i].ocean;
+			i32              wn = oc->wake_res * oc->wake_res;
+			i16             *wk = malloc(sizeof(i16) * 2 * wn + 1);
+			physics_ocean_get_wake(oc, wk);
+			f->part[i] = (f32 *)wk;
+		}
 		if (fr != NULL) {
 			f->part[i] = malloc(sizeof(f32) * FRACTURE_PS * fr->np);
 			mesh_fracture_poses(fr, f->part[i]);
+		}
+		if (sim_parts[i].hair != NULL && sim_parts[i].hair->sim != NULL) {
+			physics_hair_t *hr = sim_parts[i].hair->sim;
+			f->part[i]         = malloc(sizeof(f32) * 3 * (size_t)hr->total_verts + 1);
+			memcpy(f->part[i], hr->pos, sizeof(f32) * 3 * (size_t)hr->total_verts);
 		}
 		if (sim_parts[i].type == SIM_FIRE) {
 			// Count first, then position, velocity and heat per spark
@@ -253,7 +287,10 @@ static void sim_cache_frame() {
 				f32 *src = &p->spark[k * SIM_SPARK_FLOATS];
 				f32 *dst = &f->part[i][1 + k * SIM_SPARK_SHOWN];
 				memcpy(dst, src, sizeof(f32) * 6);
-				dst[6] = 1.0f - src[6] / src[7];
+				f32 age_norm = fminf(fmaxf(src[6] / fmaxf(src[7], 1e-4f), 0.0f), 1.0f);
+				f32 flicker  = 0.85f + 0.15f * sinf(src[6] * 26.0f + (f32)k * 2.1f);
+				// Fresh sparks glow bright golden-yellow, cooling through vivid orange to deep red embers
+				dst[6] = (0.14f + 0.78f * powf(1.0f - age_norm, 0.85f)) * flicker;
 			}
 		}
 	}
@@ -272,6 +309,19 @@ static void sim_cache_frame() {
 		f32 v[7] = {p.x, p.y, p.z, q.x, q.y, q.z, q.w};
 		memcpy(&f->bodies[i * 7], v, sizeof(v));
 	}
+}
+
+// Object-local input mesh geometry (without world transform baked in)
+static mesh_geo_t *sim_input_local(mesh_object_t *o, ui_node_t *node) {
+	mesh_nodes_t *slot          = nodes_mesh_get(o, false);
+	nodes_mesh_eval_canvas      = slot->canvas;
+	nodes_mesh_eval_slot        = slot;
+	nodes_mesh_eval_object      = o;
+	nodes_mesh_eval_unwrap      = false;
+	nodes_mesh_eval_depth       = 0;
+	nodes_mesh_eval_reads_frame = false;
+	nodes_mesh_group_reset_eval();
+	return nodes_mesh_eval_input(node, 0);
 }
 
 // World space input mesh positions
@@ -458,7 +508,7 @@ static void sim_world_reset() {
 	for (i32 i = 0; nodes_mesh_slots != NULL && i < nodes_mesh_slots->length; ++i) {
 		mesh_nodes_t  *slot = nodes_mesh_slots->buffer[i];
 		mesh_object_t *o    = nodes_mesh_object(slot->uid);
-		if (o == NULL || !ops_physics_in_stage(o->base)) {
+		if (!sim_part_active(o)) {
 			continue;
 		}
 		for (i32 j = 0; j < slot->canvas->nodes->length && sim_part_count < 255; ++j) {
@@ -470,7 +520,7 @@ static void sim_world_reset() {
 			sim_parts                 = realloc(sim_parts, sizeof(sim_part_t) * (sim_part_count + 1));
 			sim_parts[sim_part_count] = (sim_part_t){.uid = slot->uid, .node_id = node->id, .type = type, .gas = -1};
 			sim_part_count++;
-			if (type == SIM_CLOTH || type == SIM_FRACTURE) {
+			if (type == SIM_CLOTH || type == SIM_FRACTURE || type == SIM_OCEAN || type == SIM_HAIR || type == SIM_FORCE) {
 				continue;
 			}
 			f32         mn[3], mx[3];
@@ -533,6 +583,12 @@ static void sim_world_reset() {
 		sim_grid->burn        = burn;
 		sim_grid->soot        = soot;
 		sim_grid->seed        = (u32)seed;
+		for (i32 i = 0; i < sim_part_count; ++i) {
+			if (sim_parts[i].type == SIM_HAIR || sim_parts[i].type == SIM_CLOTH) {
+				sim_grid->read_vel = 1;
+				break;
+			}
+		}
 	}
 
 	// Fill
@@ -540,11 +596,60 @@ static void sim_world_reset() {
 		sim_part_t    *p    = &sim_parts[i];
 		mesh_object_t *o    = nodes_mesh_object(p->uid);
 		ui_node_t     *node = ui_get_node(nodes_mesh_get(o, false)->canvas->nodes, p->node_id);
-		f32            mn[3], mx[3];
-		mesh_geo_t    *g = sim_input(o, node, mn, mx);
+		if (p->type == SIM_FORCE) {
+			mesh_nodes_t *slot          = nodes_mesh_get(o, false);
+			nodes_mesh_eval_canvas      = slot->canvas;
+			nodes_mesh_eval_slot        = slot;
+			nodes_mesh_eval_object      = o;
+			nodes_mesh_eval_unwrap      = false;
+			nodes_mesh_eval_depth       = 0;
+			nodes_mesh_eval_reads_frame = false;
+			nodes_mesh_group_reset_eval();
+			p->force_vec    = nodes_mesh_vector(node, 1);
+			p->force_start  = (i32)math_max(0, math_floor(nodes_mesh_value(node, 2) + 0.5f));
+			p->force_frames = (i32)math_max(0, math_floor(nodes_mesh_value(node, 3) + 0.5f));
+			p->force_mode   = nodes_mesh_button(node, 0);
+			sim_input_end();
+			continue;
+		}
+		if (p->type == SIM_HAIR) {
+			mesh_geo_t *lg = sim_input_local(o, node);
+			if (lg->index_count > 0) {
+				p->hair = mesh_hair_create(o, lg, node);
+			}
+			ops_geo_free(lg);
+			sim_input_end();
+			continue;
+		}
+		f32         mn[3], mx[3];
+		mesh_geo_t *g = sim_input(o, node, mn, mx);
 		if (g->index_count > 0) {
 			if (p->type == SIM_CLOTH) {
 				sim_add_cloth(p, g, math_max(0.0, math_min(1.0, nodes_mesh_value(node, 1))));
+			}
+			else if (p->type == SIM_OCEAN) {
+				f32              sx    = fmaxf(mx[0] - mn[0], 0.1f);
+				f32              sy    = fmaxf(mx[1] - mn[1], 0.1f);
+				f32              bz    = (mn[2] + mx[2]) * 0.5f;
+				i32              res   = (i32)math_floor(nodes_mesh_value(node, 1) + 0.5f);
+				physics_ocean_t *oc    = physics_ocean_create(res, mn[0], mn[1], sx, sy, bz);
+				f32              scale = fmaxf(nodes_mesh_value(node, 2), 0.1f);
+				f32              angle = nodes_mesh_value(node, 5) * math_pi() / 180.0f;
+				oc->patch_size         = fmaxf(sx, sy) / scale;
+				oc->amplitude          = fmaxf(nodes_mesh_value(node, 3), 0.0f);
+				oc->wind_speed         = fmaxf(nodes_mesh_value(node, 4), 0.1f);
+				oc->wind_dir_x         = cosf(angle);
+				oc->wind_dir_y         = sinf(angle);
+				oc->choppiness         = fmaxf(nodes_mesh_value(node, 6), 0.0f);
+				oc->alignment          = fmaxf(nodes_mesh_value(node, 7), 0.5f);
+				oc->foam_scale         = fmaxf(nodes_mesh_value(node, 8), 0.0f);
+				oc->buoyancy           = fmaxf(nodes_mesh_value(node, 9), 0.0f);
+				oc->seed               = (u32)math_max(0, math_floor(nodes_mesh_value(node, 10)));
+				physics_ocean_reset_bodies(oc);
+				physics_ocean_step(oc, 0.0f, 0.0f);
+				p->ocean             = oc;
+				p->ocean_shown_frame = 0;
+				physics_set_ocean(oc);
 			}
 			else if (p->type == SIM_FRACTURE) {
 				p->fracture = mesh_fracture_create(g, node);
@@ -620,11 +725,11 @@ static void sim_sparks_step(sim_part_t *p, f32 dt, bool emit) {
 			k[0]   = s->min[0] + (ci + sim_spark_random(p)) * s->cell;
 			k[1]   = s->min[1] + (cj + sim_spark_random(p)) * s->cell;
 			k[2]   = s->min[2] + (ck + sim_spark_random(p)) * s->cell;
-			k[3]   = (sim_spark_random(p) - 0.5f) * size * 2.0f;
-			k[4]   = (sim_spark_random(p) - 0.5f) * size * 2.0f;
-			k[5]   = (0.5f + sim_spark_random(p)) * size * 2.0f;
+			k[3]   = (sim_spark_random(p) - 0.5f) * size * 3.2f;
+			k[4]   = (sim_spark_random(p) - 0.5f) * size * 3.2f;
+			k[5]   = (1.4f + sim_spark_random(p) * 2.8f) * size;
 			k[6]   = 0.0f;
-			k[7]   = p->spark_life * (0.5f + sim_spark_random(p));
+			k[7]   = p->spark_life * (0.45f + sim_spark_random(p) * 1.1f);
 		}
 		p->spark_carry = fminf(p->spark_carry, 1.0f);
 	}
@@ -632,7 +737,7 @@ static void sim_sparks_step(sim_part_t *p, f32 dt, bool emit) {
 	f32       max[3]  = {s->min[0] + s->nx * s->cell, s->min[1] + s->ny * s->cell, s->min[2] + s->nz * s->cell};
 	const int steps   = 4;
 	f32       h       = dt / steps;
-	f32       drag    = fminf(4.0f * h, 1.0f);
+	f32       drag    = fminf(3.0f * h, 1.0f);
 	for (i32 i = 0; i < p->spark_count;) {
 		f32 *k   = &p->spark[i * SIM_SPARK_FLOATS];
 		bool out = false;
@@ -642,9 +747,19 @@ static void sim_sparks_step(sim_part_t *p, f32 dt, bool emit) {
 			physics_sim_sample(s, (vec4_t){k[0], k[1], k[2], 1.0f}, &air, &liquid);
 			f32 a[3] = {air.x, air.y, air.z};
 			f32 g[3] = {gravity.x, gravity.y, gravity.z};
+			// Coherent swirling thermal turbulence + air draft entrainment
+			f32 inv_s    = 3.5f / fmaxf(size, 0.05f);
+			f32 px       = k[0] * inv_s;
+			f32 py       = k[1] * inv_s;
+			f32 pz       = k[2] * inv_s - k[6] * 4.0f;
+			f32 swirl[3] = {
+			    sinf(py * 1.3f + pz * 0.9f) * cosf(px * 0.7f + k[6] * 3.1f),
+			    cosf(px * 1.3f - pz * 0.8f) * sinf(py * 0.7f + k[6] * 2.7f),
+			    0.35f + 0.5f * sinf(px * 1.1f + py * 1.1f - pz * 0.6f),
+			};
 			for (i32 d = 0; d < 3; ++d) {
-				// Light embers: the air drags them along, gravity barely shows until they leave the plume
-				k[3 + d] += (a[d] - k[3 + d]) * drag + g[d] * 0.15f * h + (sim_spark_random(p) - 0.5f) * size * 6.0f * h;
+				// Light embers: carried by hot plume + coherent swirling eddies, gentle gravity
+				k[3 + d] += (a[d] - k[3 + d]) * drag + g[d] * 0.10f * h + swirl[d] * size * 4.5f * h + (sim_spark_random(p) - 0.5f) * size * 3.0f * h;
 				k[d] += k[3 + d] * h;
 				out |= k[d] < s->min[d] || k[d] >= max[d];
 			}
@@ -658,10 +773,54 @@ static void sim_sparks_step(sim_part_t *p, f32 dt, bool emit) {
 	}
 }
 
+static i32 sim_hair_obstacle_stride(const physics_hair_t *sim) {
+	return math_max((sim->total_verts + 2047) / 2048, 2);
+}
+
 static void sim_world_step() {
 	f32 dt    = 1.0f / (f32)math_max(1, tab_timeline_get_frame_rate());
 	i32 frame = sim_frame_count;
 	tab_timeline_pose_meshes((f32)frame);
+
+	// Step ocean(s) first so floating bodies & wakes interact at this frame
+	for (i32 i = 0; i < sim_part_count; ++i) {
+		if (sim_parts[i].ocean != NULL) {
+			physics_ocean_t *oc = sim_parts[i].ocean;
+			physics_ocean_reset_bodies(oc);
+			for (i32 j = 0; j < sim_part_count; ++j) {
+				if (sim_parts[j].fracture != NULL) {
+					mesh_fracture_ocean_bodies(sim_parts[j].fracture, oc);
+				}
+			}
+			physics_ocean_step(oc, dt, (f32)frame * dt);
+			sim_parts[i].ocean_shown_frame = frame;
+			physics_set_ocean(oc);
+		}
+	}
+
+	// Apply per-object impulse / force mesh nodes before stepping rigid bodies
+	for (i32 i = 0; i < sim_part_count; ++i) {
+		if (sim_parts[i].type != SIM_FORCE) {
+			continue;
+		}
+		mesh_object_t *mo = nodes_mesh_object(sim_parts[i].uid);
+		if (mo == NULL || !sim_dynamic(mo->base)) {
+			continue;
+		}
+		i32 f = frame - 1;
+		if (f < sim_parts[i].force_start) {
+			continue;
+		}
+		if (sim_parts[i].force_mode == 0) {
+			i32 dur = math_max(1, sim_parts[i].force_frames);
+			if (f < sim_parts[i].force_start + dur) {
+				physics_body_apply_impulse(mo->base->_->body->_body, sim_parts[i].force_vec);
+			}
+		}
+		else if (sim_parts[i].force_frames == 0 || f < sim_parts[i].force_start + sim_parts[i].force_frames) {
+			physics_body_apply_impulse(mo->base->_->body->_body, vec4_mult(sim_parts[i].force_vec, dt));
+		}
+	}
 
 	physics_world_step(dt);
 	for (i32 i = 0; i < sim_part_count; ++i) {
@@ -670,12 +829,16 @@ static void sim_world_step() {
 		}
 	}
 
-	// Cloth and chunks are solids for the grid
+	// Cloth, hair and chunks are solids for the grid
 	if (sim_grid != NULL) {
 		i32 points = 0;
 		for (i32 i = 0; i < sim_part_count; ++i) {
 			points += sim_parts[i].cloth != NULL ? sim_parts[i].cloth->count : 0;
 			points += sim_parts[i].fracture != NULL ? sim_parts[i].fracture->gs[sim_parts[i].fracture->np] : 0;
+			if (sim_parts[i].hair != NULL && sim_parts[i].hair->sim != NULL) {
+				i32 stride = sim_hair_obstacle_stride(sim_parts[i].hair->sim);
+				points += sim_parts[i].hair->sim->total_verts / stride + 1;
+			}
 		}
 		free(sim_grid->obstacles);
 		sim_grid->obstacles      = malloc(sizeof(f32) * 6 * points + 1);
@@ -689,6 +852,10 @@ static void sim_world_step() {
 			}
 			if (sim_parts[i].fracture != NULL) {
 				sim_grid->obstacle_count += mesh_fracture_obstacles(sim_parts[i].fracture, &sim_grid->obstacles[sim_grid->obstacle_count * 6]);
+			}
+			if (sim_parts[i].hair != NULL && sim_parts[i].hair->sim != NULL) {
+				i32 stride = sim_hair_obstacle_stride(sim_parts[i].hair->sim);
+				sim_grid->obstacle_count += mesh_hair_obstacles(sim_parts[i].hair, &sim_grid->obstacles[sim_grid->obstacle_count * 6], stride);
 			}
 		}
 		u32 emit = 0;
@@ -707,6 +874,39 @@ static void sim_world_step() {
 	for (i32 i = 0; i < sim_part_count; ++i) {
 		if (sim_parts[i].cloth != NULL) {
 			physics_cloth_step(sim_parts[i].cloth, dt, sim_grid);
+		}
+	}
+	for (i32 i = 0; i < sim_part_count; ++i) {
+		if (sim_parts[i].hair == NULL || sim_parts[i].hair->sim == NULL) {
+			continue;
+		}
+		mesh_object_t *o = nodes_mesh_object(sim_parts[i].uid);
+		if (o == NULL) {
+			continue;
+		}
+		if (sim_dynamic(o->base)) {
+			physics_body_update(o->base->_->body);
+		}
+		physics_hair_reset_extra_spheres(sim_parts[i].hair->sim);
+		for (i32 j = 0; j < sim_part_count; ++j) {
+			if (sim_parts[j].fracture != NULL) {
+				mesh_fracture_hair_spheres(sim_parts[j].fracture, sim_parts[i].hair->sim);
+			}
+		}
+		mesh_geo_t   *local_g = NULL;
+		mesh_nodes_t *slot    = nodes_mesh_get(o, false);
+		if (slot != NULL && slot->input != NULL && slot->input->_->skin_blob != NULL) {
+			if (rig_pose_mesh_data(o, slot->input, (f32)frame)) {
+				ui_node_t *node = ui_get_node(slot->canvas->nodes, sim_parts[i].node_id);
+				if (node != NULL) {
+					local_g = sim_input_local(o, node);
+					sim_input_end();
+				}
+			}
+		}
+		mesh_hair_frame(sim_parts[i].hair, o, local_g, dt, sim_grid);
+		if (local_g != NULL) {
+			ops_geo_free(local_g);
 		}
 	}
 	sim_cache_frame();
@@ -736,12 +936,30 @@ static void sim_world_show(i32 frame) {
 		}
 		g_context->ddirty = 2;
 	}
+	f32  dt        = 1.0f / (f32)math_max(1, tab_timeline_get_frame_rate());
+	bool any_ocean = false;
 	for (i32 i = 0; i < sim_part_count; ++i) {
+		if (sim_parts[i].ocean != NULL) {
+			any_ocean = true;
+			if (sim_parts[i].ocean_shown_frame != frame) {
+				physics_ocean_show(sim_parts[i].ocean, (f32)frame * dt, (const i16 *)f->part[i]);
+				sim_parts[i].ocean_shown_frame = frame;
+			}
+		}
+		if (sim_parts[i].type == SIM_FORCE) {
+			continue;
+		}
 		mesh_object_t *mo   = nodes_mesh_object(sim_parts[i].uid);
 		mesh_nodes_t  *slot = mo != NULL ? nodes_mesh_get(mo, false) : NULL;
 		if (slot != NULL) {
 			slot->dirty = true;
 		}
+	}
+	if (any_ocean) {
+		if (g_context->rtdirty == 0) {
+			g_context->rtdirty = 3;
+		}
+		g_context->ddirty = 2;
 	}
 	nodes_mesh_request_refresh();
 	sim_shown = frame;
@@ -945,6 +1163,17 @@ f32 *sim_world_cloth(i32 uid, i32 node_id, i32 **particle, i32 *vertex_count) {
 }
 
 // NULL when not simulated yet
+mesh_hair_t *sim_world_hair(i32 uid, i32 node_id, f32 **pos) {
+	sim_part_t  *p = sim_part(uid, node_id);
+	sim_frame_t *f = sim_shown_frame();
+	if (p == NULL || f == NULL || p->hair == NULL || f->part == NULL) {
+		return NULL;
+	}
+	*pos = f->part[p - sim_parts];
+	return p->hair;
+}
+
+// NULL when not simulated yet
 mesh_fracture_t *sim_world_fracture(i32 uid, i32 node_id, f32 **poses) {
 	sim_part_t  *p = sim_part(uid, node_id);
 	sim_frame_t *f = sim_shown_frame();
@@ -953,6 +1182,28 @@ mesh_fracture_t *sim_world_fracture(i32 uid, i32 node_id, f32 **poses) {
 	}
 	*poses = f->part[p - sim_parts];
 	return p->fracture;
+}
+
+// NULL when not simulated yet
+physics_ocean_t *sim_world_ocean(i32 uid, i32 node_id) {
+	sim_part_t *p = sim_part(uid, node_id);
+	return p != NULL ? p->ocean : NULL;
+}
+
+// High-res GPU ocean shade texture (detail normal, foam, crest) for an object, or the first active ocean
+gpu_texture_t *sim_world_ocean_shade(i32 uid) {
+	physics_ocean_t *fallback = NULL;
+	for (i32 i = 0; i < sim_part_count; ++i) {
+		if (sim_parts[i].ocean != NULL) {
+			if (sim_parts[i].uid == uid) {
+				return physics_ocean_shade_texture(sim_parts[i].ocean);
+			}
+			if (fallback == NULL) {
+				fallback = sim_parts[i].ocean;
+			}
+		}
+	}
+	return fallback != NULL ? physics_ocean_shade_texture(fallback) : NULL;
 }
 
 static vec4_t *sim_export_loc = NULL;

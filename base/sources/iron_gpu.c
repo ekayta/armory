@@ -313,6 +313,11 @@ void gpu_create_framebuffers(int depth_buffer_bits) {
 }
 
 void gpu_texture_destroy(gpu_texture_t *texture) {
+	for (int i = 0; i < GPU_MAX_TEXTURES; ++i) {
+		if (current_textures[i] == texture) {
+			current_textures[i] = NULL;
+		}
+	}
 	textures_to_destroy[textures_to_destroy_count] = *texture;
 	textures_to_destroy_count++;
 	if (textures_to_destroy_count >= 128) {
@@ -402,7 +407,7 @@ static gpu_raytrace_pipeline_t      rt_pipeline;
 static gpu_acceleration_structure_t rt_accel;
 static bool                         rt_created              = false;
 static bool                         rt_accel_created        = false;
-static const int                    rt_constant_buffer_size = 36;
+static const int                    rt_constant_buffer_size = 40;
 
 void _gpu_raytrace_init(buffer_t *shader) {
 	if (rt_created) {

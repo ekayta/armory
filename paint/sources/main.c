@@ -1,12 +1,15 @@
 
 #include "global.h"
 
+#include "io/export_abc.c"
 #include "io/export_arm.c"
 #include "io/export_exr.c"
+#include "io/export_flipbook.c"
 #include "io/export_mesh.c"
 #include "io/export_obj.c"
 #include "io/export_player.c"
 #include "io/export_texture.c"
+#include "io/export_vdb.c"
 #include "io/import_arm.c"
 #include "io/import_asset.c"
 #include "io/import_blend_mesh.c"
@@ -61,6 +64,7 @@
 #include "nodes_material/geometry_node.c"
 #include "nodes_material/gradient_texture_node.c"
 #include "nodes_material/group_node.c"
+#include "nodes_material/hair_node.c"
 #include "nodes_material/hue_saturation_value_node.c"
 #include "nodes_material/image_texture_node.c"
 #include "nodes_material/invert_color_node.c"
@@ -78,6 +82,7 @@
 #include "nodes_material/normal_map_node.c"
 #include "nodes_material/normal_node.c"
 #include "nodes_material/object_info_node.c"
+#include "nodes_material/ocean_node.c"
 #include "nodes_material/picker_node.c"
 #include "nodes_material/quantize_node.c"
 #include "nodes_material/replace_color_node.c"
@@ -113,8 +118,10 @@
 #include "nodes_mesh/mesh_displace_node.c"
 #include "nodes_mesh/mesh_fire_node.c"
 #include "nodes_mesh/mesh_fluid_node.c"
+#include "nodes_mesh/mesh_force_node.c"
 #include "nodes_mesh/mesh_fracture_node.c"
 #include "nodes_mesh/mesh_group_node.c"
+#include "nodes_mesh/mesh_hair_node.c"
 #include "nodes_mesh/mesh_image_node.c"
 #include "nodes_mesh/mesh_input_node.c"
 #include "nodes_mesh/mesh_join_node.c"
@@ -122,6 +129,7 @@
 #include "nodes_mesh/mesh_math_node.c"
 #include "nodes_mesh/mesh_mirror_node.c"
 #include "nodes_mesh/mesh_object_node.c"
+#include "nodes_mesh/mesh_ocean_node.c"
 #include "nodes_mesh/mesh_output_node.c"
 #include "nodes_mesh/mesh_scatter_node.c"
 #include "nodes_mesh/mesh_script_node.c"
@@ -196,6 +204,7 @@
 #include "ui/ui_box.c"
 #include "ui/ui_dock.c"
 #include "ui/ui_files.c"
+#include "ui/ui_files_dialog.c"
 #include "ui/ui_header.c"
 #include "ui/ui_menu.c"
 #include "ui/ui_menubar.c"
@@ -275,6 +284,9 @@
 #ifdef WITH_PLUGINS
 void plugins_init();
 #endif
+#ifdef IS_EDITOR
+void editor_init();
+#endif
 
 void _kickstart() {
 	_render_path_cached_shader_contexts = any_map_create();
@@ -304,10 +316,10 @@ void _kickstart() {
 
 	ui_toolbar_tool_names = any_array_create_from_raw(
 	    (void *[]){
-	        _tr("Brush"),     _tr("Eraser"),  _tr("Fill"),     _tr("Decal"),   _tr("Text"),   _tr("Clone"), _tr("Blur"),      _tr("Particle"),
-	        _tr("ColorID"),   _tr("Picker"),  _tr("Material"), _tr("Cursor"),  _tr("Select"), _tr("Empty"), _tr("Plane"),     _tr("Cube"),
-	        _tr("Sphere"),    _tr("Cone"),    _tr("Cylinder"), _tr("Capsule"), _tr("Torus"),  _tr("Text"),  _tr("Path"),      _tr("Curve"),
-	        _tr("Subdivide"), _tr("Extrude"), _tr("Bake"), // Hidden, used by Bake Texture node
+	        _tr("Brush"),    _tr("Eraser"),  _tr("Fill"),   _tr("Decal"),     _tr("Text"),     _tr("Clone"),   _tr("Blur"),
+	        _tr("Particle"), _tr("ColorID"), _tr("Picker"), _tr("Material"),  _tr("Cursor"),   _tr("Select"),  _tr("Empty"),
+	        _tr("Plane"),    _tr("Cube"),    _tr("Sphere"), _tr("Cone"),      _tr("Cylinder"), _tr("Capsule"), _tr("Torus"),
+	        _tr("Text"),     _tr("Path"),    _tr("Curve"),  _tr("Subdivide"), _tr("Extrude"),  _tr("Bake"), // Hidden, used by Bake Texture node
 	    },
 	    27);
 
@@ -416,7 +428,7 @@ void _kickstart() {
 	ui_sidebar_w_mini             = ui_sidebar_default_w_mini;
 	console_last_traces           = any_array_create(0);
 	ui_box_hwnd                   = ui_window_create();
-	render_path_raytrace_f32a     = f32_array_create(36);
+	render_path_raytrace_f32a     = f32_array_create(40);
 	render_path_raytrace_help_mat = mat4_identity();
 	neural_node_results           = any_imap_create();
 
@@ -426,6 +438,9 @@ void _kickstart() {
 	sys_on_x      = base_x;
 	sys_on_y      = base_y;
 
+#ifdef IS_EDITOR
+	editor_init();
+#endif
 	iron_set_app_name(manifest_title); // Used to locate external application data folder
 #if (defined(IRON_WINDOWS) || defined(IRON_LINUX) || defined(IRON_MACOS)) && !defined(IS_PLAYER)
 	args_mcp();
@@ -434,6 +449,11 @@ void _kickstart() {
 	config_init();
 	context_init();
 	sys_start(config_get_options());
+
+	if (g_config->viewport_mode == VIEWPORT_MODE_PATH_TRACE && !gpu_raytrace_supported()) {
+		g_config->viewport_mode  = VIEWPORT_MODE_LIT;
+		g_context->viewport_mode = VIEWPORT_MODE_LIT;
+	}
 
 #ifdef is_debug
 	double t_start = iron_time();
@@ -457,7 +477,6 @@ void _kickstart() {
 #ifdef WITH_PLUGINS
 	plugins_init();
 #endif
-	ops_skin_init();
 
 	base_init();
 

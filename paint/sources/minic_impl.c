@@ -1500,14 +1500,6 @@ void script_material_set(slot_material_t *m) {
 	script_gpu_end(current, in_use);
 }
 
-static slot_material_t *script_object_material_slot = NULL;
-static shader_data_t   *script_object_material_data = NULL;
-
-static void script_object_material_reset(void) {
-	script_object_material_slot = NULL;
-	script_object_material_data = NULL;
-}
-
 void script_object_set_material(object_t *o, slot_material_t *m) {
 	if (o == NULL || g_project == NULL || g_project->_ == NULL || g_project->_->materials == NULL) {
 		return;
@@ -1515,14 +1507,10 @@ void script_object_set_material(object_t *o, slot_material_t *m) {
 	if (!string_equals(o->ext_type, "mesh_object_t")) {
 		return;
 	}
-	i32 index = m != NULL ? array_index_of(g_project->_->materials, m) : -1;
-	if (index >= 0 && m != script_object_material_slot) {
-		script_object_material_reset();
-		script_object_material_slot = m;
-		script_object_material_data = make_mesh_preview_viewport(m);
-	}
-	bool was_paintable = tab_meshes_get_linked_override(o->ext) < 0;
-	tab_meshes_set_override_data(o->ext, index, index >= 0 ? script_object_material_data : NULL);
+	i32            index         = m != NULL ? array_index_of(g_project->_->materials, m) : -1;
+	shader_data_t *data          = index >= 0 ? tab_meshes_find_override_data(index) : NULL;
+	bool           was_paintable = tab_meshes_get_linked_override(o->ext) < 0;
+	tab_meshes_set_override_data(o->ext, index, data);
 	if (was_paintable != (tab_meshes_get_linked_override(o->ext) < 0)) {
 		ops_mesh_visibility_changed();
 	}
@@ -1533,9 +1521,6 @@ void script_object_set_material(object_t *o, slot_material_t *m) {
 void script_material_delete(slot_material_t *m) {
 	if (m == NULL || g_project == NULL || g_project->_ == NULL || g_project->_->materials == NULL) {
 		return;
-	}
-	if (m == script_object_material_slot) {
-		script_object_material_reset();
 	}
 	if (g_project->_->materials->length <= 1) {
 		return;
@@ -1991,7 +1976,6 @@ void script_material_update(void) {
 	if (g_context == NULL || g_context->material == NULL) {
 		return;
 	}
-	script_object_material_reset();
 
 	gpu_texture_t *current;
 	bool           in_use;
@@ -1999,6 +1983,7 @@ void script_material_update(void) {
 
 	make_material_parse_paint_material(true);
 	ops_render_make_material_preview();
+	tab_meshes_refresh_overrides(g_context->material);
 	if (context_is_decal()) {
 		ops_render_make_decal_preview();
 	}
@@ -2013,8 +1998,10 @@ void script_material_update(void) {
 		ui_header_handle->redraws = 2;
 	}
 	ui_dock_redraw(1);
-	g_context->ddirty  = 2;
-	g_context->rtdirty = 1;
+	g_context->ddirty = 2;
+	if (g_context->rtdirty == 0 || g_context->rtdirty == 3) {
+		g_context->rtdirty = 4;
+	}
 }
 
 string_array_t *script_shape_list(void) {
@@ -2628,77 +2615,10 @@ void script_clip_play(object_t *o, i32 start, i32 end) {
 	}
 }
 
-// Frames in the skinned mesh clip, 0 without one
-i32 script_clip_frame_count(object_t *o) {
-	if (o == NULL || o->ext_type == NULL || !string_equals(o->ext_type, "mesh_object_t")) {
-		return 0;
-	}
-	mesh_object_t *mo = o->ext;
-	return ops_skin_frame_count(mo->data->_->skin_blob);
-}
-
 void script_clip_set_frame(object_t *o, i32 frame) {
 	if (o != NULL && o->ext_type != NULL && string_equals(o->ext_type, "mesh_object_t")) {
 		tab_timeline_clip_set_frame(o->ext, frame);
 	}
-}
-
-i32 script_clip_find_bone(object_t *o, char *name) {
-	if (o == NULL || o->ext_type == NULL || !string_equals(o->ext_type, "mesh_object_t")) {
-		return -1;
-	}
-	mesh_object_t *mo = o->ext;
-	return ops_skin_find_bone(mo->data->_->skin_blob, name);
-}
-
-void script_clip_rotate_bone(object_t *o, i32 bone, vec4_t axis, f32 angle) {
-	if (o == NULL || o->ext_type == NULL || !string_equals(o->ext_type, "mesh_object_t")) {
-		return;
-	}
-	mesh_object_t       *mo = o->ext;
-	mesh_data_runtime_t *rt = mo->data->_ ;
-	if (rt->skin_blob == NULL) {
-		return;
-	}
-	if (bone < 0) {
-		if (rt->skin_rot_count > 0) {
-			rt->skin_rot_count = 0;
-			rt->skin_dirty     = true;
-		}
-		return;
-	}
-	for (i32 i = 0; i < rt->skin_rot_count; ++i) {
-		if (rt->skin_rots[i].bone == bone) {
-			if (fabsf(rt->skin_rots[i].ax - axis.x) > 1e-6f || fabsf(rt->skin_rots[i].ay - axis.y) > 1e-6f ||
-			    fabsf(rt->skin_rots[i].az - axis.z) > 1e-6f || fabsf(rt->skin_rots[i].angle - angle) > 1e-6f) {
-				rt->skin_rots[i].ax    = axis.x;
-				rt->skin_rots[i].ay    = axis.y;
-				rt->skin_rots[i].az    = axis.z;
-				rt->skin_rots[i].angle = angle;
-				rt->skin_dirty         = true;
-			}
-			return;
-		}
-	}
-	if (rt->skin_rot_count < 8) {
-		skin_bone_rot_t *r = &rt->skin_rots[rt->skin_rot_count++];
-		r->bone            = bone;
-		r->ax              = axis.x;
-		r->ay              = axis.y;
-		r->az              = axis.z;
-		r->angle           = angle;
-		rt->skin_dirty     = true;
-	}
-}
-
-mat4_t script_clip_get_bone_mat(object_t *o, i32 bone) {
-	if (o == NULL || o->ext_type == NULL || !string_equals(o->ext_type, "mesh_object_t")) {
-		return mat4_identity();
-	}
-	mesh_object_t       *mo    = o->ext;
-	mesh_data_runtime_t *rt    = mo->data->_ ;
-	i32                  frame = rt->skin_frame >= 0 ? rt->skin_frame : 0;
-	return ops_skin_bone_mat(rt->skin_blob, frame, bone, rt->skin_rots, rt->skin_rot_count);
 }
 
 void script_timeline_add_keyframe(char *name, i32 frame) {

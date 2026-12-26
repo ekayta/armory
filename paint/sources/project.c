@@ -99,6 +99,9 @@ void project_cleanup() {
 	}
 
 	if (g_project->_->paint_objects != NULL) {
+		if (g_project->_->materials != NULL && g_project->_->materials->length > 0) {
+			tab_meshes_reset_overrides();
+		}
 		for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
 			mesh_object_t *p = g_project->_->paint_objects->buffer[i];
 			object_set_parent(p->base, NULL);
@@ -125,6 +128,12 @@ void project_cleanup() {
 
 void project_new_on_next_frame(void *_) {
 	// Once layers and meshes are populated on project open
+#ifdef IS_EDITOR
+	if (string_equals(g_project->_->filepath, "") && g_project->_->paint_objects->length == 1 && g_project->_->materials->length > 0 &&
+	    string_equals(g_context->paint_object->base->name, "Tessellated") && tab_meshes_get_override(g_context->paint_object) < 0) {
+		tab_meshes_assign_material(g_context->paint_object, g_project->_->materials->buffer[0]);
+	}
+#endif
 	ops_render_make_material_preview();
 	g_context->ddirty = 4;
 }
@@ -142,9 +151,10 @@ void project_new(bool reset_layers) {
 		project_cleanup();
 		g_project->_->filepath = "";
 	}
-	g_project->stages          = NULL;
-	g_project->_->translucency = false;
-	project_scripts_trusted    = true;
+	g_project->stages                 = NULL;
+	g_project->_->translucency        = false;
+	project_scripts_trusted           = true;
+	render_path_raytrace_focus_object = NULL;
 
 	if (g_project->_->layers->length == 0) {
 		any_array_push(g_project->_->layers, slot_layer_create("", LAYER_SLOT_TYPE_LAYER, NULL));
@@ -199,7 +209,20 @@ void project_new(bool reset_layers) {
 	while (g_project->_->materials->length > 0) {
 		slot_material_unload(array_pop(g_project->_->materials));
 	}
-	any_array_push(g_project->_->materials, slot_material_create(m, NULL));
+	slot_material_t *mat = slot_material_create(m, NULL);
+#ifdef IS_EDITOR
+	for (i32 i = 0; i < mat->canvas->nodes->length; ++i) {
+		ui_node_t *n = mat->canvas->nodes->buffer[i];
+		if (string_equals(n->type, "OUTPUT_MATERIAL_PBR")) {
+			n->inputs->buffer[0]->default_value->buffer[0] = layers_default_base;
+			n->inputs->buffer[0]->default_value->buffer[1] = layers_default_base;
+			n->inputs->buffer[0]->default_value->buffer[2] = layers_default_base;
+			n->inputs->buffer[0]->default_value->buffer[3] = 1.0;
+			n->inputs->buffer[3]->default_value->buffer[0] = layers_default_rough;
+		}
+	}
+#endif
+	any_array_push(g_project->_->materials, mat);
 	tab_meshes_reset_overrides();
 
 	g_context->picker_material_mask        = false;
@@ -244,6 +267,15 @@ void project_new(bool reset_layers) {
 		while (g_project->_->layers->length > 0) {
 			slot_layer_unload(array_pop(g_project->_->layers));
 		}
+		if (import_arm_has_project_blob()) {
+			project_t *fresh     = calloc(1, sizeof(project_t));
+			fresh->_             = g_project->_;
+			fresh->mesh_assets   = g_project->mesh_assets;
+			fresh->packed_assets = g_project->packed_assets;
+			fresh->swatches      = g_project->swatches;
+			g_project            = fresh;
+		}
+		import_arm_free_blobs();
 		slot_layer_t *layer = slot_layer_create("", LAYER_SLOT_TYPE_LAYER, NULL);
 		any_array_push(g_project->_->layers, layer);
 		context_set_layer(layer);
@@ -264,10 +296,16 @@ void project_new(bool reset_layers) {
 	scene_camera->data->near_plane      = 0.01;
 	scene_camera->data->far_plane       = 100.0;
 	scene_camera->data->frustum_culling = false;
+	g_context->pathtrace_mode           = PATHTRACE_MODE_FAST;
+	render_path_raytrace_fog_density    = 0.0;
+	render_path_raytrace_fog_color      = 0xffffffff;
+	render_path_raytrace_dof            = 0.0;
 	viewport_reset();
 	viewport_scale_to_bounds(1.8);
-	render_path_raytrace_ready = false;
-	tab_scripts_minimap_dirty  = true;
+	render_path_raytrace_ready       = false;
+	render_path_raytrace_last_envmap = NULL;
+	tab_scripts_text                 = "";
+	tab_scripts_minimap_dirty        = true;
 
 	sys_notify_on_next_frame(&project_new_on_next_frame, NULL);
 }
@@ -376,24 +414,15 @@ static bool project_skin_in_view(mesh_object_t *o) {
 	return !scene_camera->data->frustum_culling || !o->culled || g_context->viewport_mode == VIEWPORT_MODE_PATH_TRACE || base_is_split();
 }
 
-bool project_reskin_object(mesh_object_t *o, i32 frame) {
+bool project_reskin_object(mesh_object_t *o) {
 	mesh_data_t *md = o->data;
 	if (md->_->skin_blob == NULL) {
 		return false;
 	}
 
-	// Each mesh loops over its own animation length
-	i32 frames     = ops_skin_frame_count(md->_->skin_blob);
-	i32 mesh_frame = frames > 0 ? frame % frames : frame;
-	if (mesh_frame == md->_->skin_frame && !md->_->skin_dirty) {
-		md->_->skin_pending = false;
-		return false;
-	}
-
 	// Skip skinning culled meshes, project_reskin_pending() poses them once back in view
 	if (!project_skin_in_view(o)) {
-		md->_->skin_pending       = true;
-		md->_->skin_pending_frame = mesh_frame;
+		md->_->skin_pending = true;
 		return false;
 	}
 	md->_->skin_pending = false;
@@ -401,7 +430,7 @@ bool project_reskin_object(mesh_object_t *o, i32 frame) {
 	vertex_array_t *pos       = mesh_data_get_vertex_array(md, "pos");
 	vertex_array_t *nor       = mesh_data_get_vertex_array(md, "nor");
 	f32             scale_pos = md->scale_pos;
-	if (!ops_skin_apply_posed(md->_->skin_blob, mesh_frame, md->_->skin_rots, md->_->skin_rot_count, pos->values, nor->values, &md->scale_pos)) {
+	if (!ops_skin_apply(md->_->skin_blob, pos->values, nor->values, &md->scale_pos)) {
 		return false;
 	}
 	if (md->scale_pos != scale_pos) {
@@ -409,26 +438,8 @@ bool project_reskin_object(mesh_object_t *o, i32 frame) {
 		transform_build_matrix(o->base->transform);
 	}
 
-	md->_->skin_frame = mesh_frame;
-	md->_->skin_dirty = false;
 	mesh_data_build_vertices(md->_->vertex_buffer, md->vertex_arrays);
 	nodes_mesh_source_changed(o);
-	return true;
-}
-
-// Poses the skinned meshes at a frame
-bool project_reskin_mesh(int frame) {
-	bool any = false;
-	for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
-		mesh_object_t *o = g_project->_->paint_objects->buffer[i];
-		if (o->base->visible && project_reskin_object(o, frame)) {
-			any = true;
-		}
-	}
-	if (!any) {
-		return false;
-	}
-	project_reskin_finish();
 	return true;
 }
 
@@ -437,7 +448,7 @@ void project_reskin_pending() {
 	bool any = false;
 	for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
 		mesh_object_t *o = g_project->_->paint_objects->buffer[i];
-		if (o->data->_->skin_pending && o->base->visible && project_reskin_object(o, o->data->_->skin_pending_frame)) {
+		if (o->data->_->skin_pending && o->base->visible && project_reskin_object(o)) {
 			any = true;
 		}
 	}
@@ -458,8 +469,9 @@ void project_reskin_finish() {
 			sculpt_bake_to_mesh();
 		}
 	}
-	g_context->ddirty          = 4;
-	render_path_raytrace_ready = false;
+	g_context->ddirty                = 4;
+	render_path_raytrace_ready       = false;
+	render_path_raytrace_last_envmap = NULL;
 }
 
 static mesh_object_t_array_t *project_unwrap_objects = NULL;
@@ -555,6 +567,7 @@ void project_reimport_textures() {
 
 void project_reimport_texture_load_on_next_frame(void *_) {
 	make_material_parse_paint_material(true);
+	tab_meshes_refresh_all_overrides();
 	ops_render_make_material_preview();
 	ui_dock_redraw(TAB_AREA_SIDEBAR1);
 }

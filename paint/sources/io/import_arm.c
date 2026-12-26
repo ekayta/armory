@@ -1,7 +1,45 @@
 
 #include "../global.h"
 
-static u64 import_arm_progress_unpacked = 0;
+static u64          import_arm_progress_unpacked = 0;
+static void        *import_arm_project_blob      = NULL;
+static any_array_t *import_arm_extra_blobs       = NULL;
+
+bool import_arm_has_project_blob(void) {
+	return import_arm_project_blob != NULL;
+}
+
+static void import_arm_track_extra_blob(void *blob) {
+	if (blob == NULL) {
+		return;
+	}
+	if (import_arm_extra_blobs == NULL) {
+		import_arm_extra_blobs = any_array_create(0);
+	}
+	any_array_push(import_arm_extra_blobs, blob);
+}
+
+void import_arm_free_blobs(void) {
+	if (import_arm_project_blob != NULL) {
+		armpack_free(import_arm_project_blob);
+		import_arm_project_blob = NULL;
+	}
+	if (import_arm_extra_blobs != NULL) {
+		for (i32 i = 0; i < import_arm_extra_blobs->length; ++i) {
+			armpack_free(import_arm_extra_blobs->buffer[i]);
+		}
+		import_arm_extra_blobs->length = 0;
+	}
+}
+
+void import_arm_free_decoded(project_t *project, void *blob) {
+	if (blob != NULL) {
+		if (project != NULL && (void *)project != blob) {
+			free(project);
+		}
+		armpack_free(blob);
+	}
+}
 
 static buffer_t *import_arm_open_blob(char *path, bool *mapped) {
 	*mapped = false;
@@ -29,7 +67,7 @@ void import_arm_run_project_on_next_frame(void *_) {
 	scene_world->strength       = g_project->envmap_strength;
 	g_context->envmap_angle     = g_project->envmap_angle;
 	g_context->show_envmap_blur = g_project->envmap_blur;
-	if (g_context->show_envmap_blur) {
+	if (g_context->show_envmap && g_context->show_envmap_blur) {
 		scene_world->_->envmap = scene_world->_->radiance_mipmaps->buffer[0];
 	}
 }
@@ -43,7 +81,19 @@ static buffer_t *import_arm_get_mesh_skin(project_t *project, i32 i) {
 		return NULL;
 	}
 	buffer_t *blob = project->mesh_skins->buffer[i];
-	return (blob != NULL && blob->length > 0) ? blob : NULL; // Empty buffer = no skin
+	if (blob == NULL || blob->length == 0) {
+		return NULL; // Empty buffer = no skin
+	}
+	u32 src;
+	if (ops_skin_blob_is_link(blob, &src)) {
+		if (src < (u32)project->mesh_skins->length && (i32)src != i) {
+			buffer_t *target = project->mesh_skins->buffer[src];
+			u32       dummy;
+			return (target != NULL && target->length > 0 && !ops_skin_blob_is_link(target, &dummy)) ? target : NULL;
+		}
+		return NULL;
+	}
+	return blob;
 }
 
 static mesh_data_t_array_t *import_arm_get_mesh_datas(project_t *project, string_array_t *mesh_names) {
@@ -57,9 +107,8 @@ static mesh_data_t_array_t *import_arm_get_mesh_datas(project_t *project, string
 			string_array_push(mesh_names, object_name);
 		}
 		else {
-			mesh_data_t *md   = mesh_data_create(raw);
-			md->_->skin_blob  = import_arm_get_mesh_skin(project, i);
-			md->_->skin_frame = -1;
+			mesh_data_t *md  = mesh_data_create(raw);
+			md->_->skin_blob = import_arm_get_mesh_skin(project, i);
 			any_array_push(mesh_datas, md);
 			string_array_push(mesh_names, md->name);
 		}
@@ -101,17 +150,27 @@ void import_arm_run_mesh(project_t *raw) {
 	history_reset();
 }
 
-project_t *import_arm_decode_project(buffer_t *b) {
+project_t *import_arm_decode_project(buffer_t *b, void **out_blob) {
+	if (out_blob != NULL) {
+		*out_blob = NULL;
+	}
 	if (!import_arm_has_version(b)) { // Mesh only
 		scene_t   *scene = armpack_decode(b);
 		project_t *proj  = calloc(1, sizeof(project_t));
 		proj->mesh_datas = scene->mesh_datas;
+		if (out_blob != NULL) {
+			*out_blob = scene;
+		}
 		return proj;
 	}
 	if (import_arm_is_old(b)) {
 		return import_arm_from_old(b);
 	}
-	return armpack_decode(b);
+	project_t *proj = armpack_decode(b);
+	if (out_blob != NULL) {
+		*out_blob = proj;
+	}
+	return proj;
 }
 
 static bool import_arm_is_selected(i32_array_t *selected, i32 i) {
@@ -427,7 +486,6 @@ typedef struct import_arm_layer_job {
 	u32                  size;
 	gpu_texture_format_t format;
 	bool                 check_alpha;
-	bool                 is_sculpt;
 	bool                 has_alpha;
 } import_arm_layer_job_t;
 
@@ -476,7 +534,12 @@ static void import_arm_upload_layer_job(import_arm_layer_job_t *job, uint8_t *pi
 	buffer_t       b    = {.buffer = pixels, .length = job->size, .capacity = job->size};
 	gpu_texture_t *temp = gpu_create_texture_from_bytes_raw(&b, job->res, job->res, job->format);
 	draw_begin(job->target, false, 0);
-	draw_set_pipeline(job->is_sculpt ? pipes_copy128 : g_project->is_bgra ? pipes_copy_bgra : pipes_copy);
+	gpu_pipeline_t *pipe = job->target->format == GPU_TEXTURE_FORMAT_RGBA128  ? pipes_copy128
+	                       : job->target->format == GPU_TEXTURE_FORMAT_RGBA64 ? pipes_copy64
+	                       : job->target->format == GPU_TEXTURE_FORMAT_R8     ? pipes_copy8
+	                       : g_project->is_bgra                               ? pipes_copy_bgra
+	                                                                          : pipes_copy;
+	draw_set_pipeline(pipe);
 	draw_image(temp, 0, 0);
 	draw_set_pipeline(NULL);
 	draw_end();
@@ -899,9 +962,9 @@ static void import_arm_import_materials(project_t *project, char *path, i32_arra
 	}
 }
 
-static void import_arm_run_mesh_append_from_project(project_t *project, char *path, i32_array_t *selected, i32_array_t *src_to_dest_mat) {
+static bool import_arm_run_mesh_append_from_project(project_t *project, char *path, i32_array_t *selected, i32_array_t *src_to_dest_mat) {
 	if (project->mesh_datas == NULL || project->mesh_datas->length == 0) {
-		return;
+		return false;
 	}
 
 	string_array_t        *mesh_names       = string_array_create(0);
@@ -920,7 +983,8 @@ static void import_arm_run_mesh_append_from_project(project_t *project, char *pa
 			continue;
 		}
 		mesh_data_t   *md     = mesh_datas->buffer[i];
-		mesh_object_t *object = scene_add_mesh_object(md, g_context->paint_object->material, NULL);
+		shader_data_t *mat    = g_project->_->materials->length > 0 ? g_project->_->materials->buffer[0]->data : g_context->paint_object->material;
+		mesh_object_t *object = scene_add_mesh_object(md, mat, NULL);
 		object->base->name    = mesh_names->buffer[i];
 
 		if (project->mesh_transforms != NULL && i < project->mesh_transforms->length) {
@@ -940,22 +1004,28 @@ static void import_arm_run_mesh_append_from_project(project_t *project, char *pa
 			first = object;
 		}
 
+		bool has_override = false;
 		if (src_to_dest_mat != NULL) {
 			i32 src_mat = import_arm_mesh_material_index(project, i);
 			if (src_mat >= 0 && src_mat < src_to_dest_mat->length) {
 				i32 dest_mat = src_to_dest_mat->buffer[src_mat];
 				if (dest_mat >= 0) {
 					tab_meshes_set_override(object, dest_mat);
-					assigned = true;
+					has_override = true;
+					assigned     = true;
 				}
 			}
+		}
+		if (!has_override && g_config->tools == TOOLS_OBJECT && g_project->_->materials->length > 0 && md->index_array->length > 0) {
+			tab_meshes_set_override_data(object, 0, tab_meshes_find_override_data(0));
+			assigned = true;
 		}
 	}
 
 	if (appended == 0) {
 		array_delete(src_to_dest_obj);
 		array_delete(appended_objects);
-		return;
+		return false;
 	}
 
 	if (project->mesh_nodes != NULL && project->mesh_nodes_objects != NULL) {
@@ -1034,8 +1104,9 @@ static void import_arm_run_mesh_append_from_project(project_t *project, char *pa
 	ops_uv_trianglemap_cached = false;
 	ops_uv_seammap_cached     = false;
 	ops_uv_dilatemap_cached   = false;
-	g_context->ddirty          = 4;
+	g_context->ddirty         = 4;
 	ui_dock_redraw(TAB_AREA_SIDEBAR0);
+	return true;
 }
 
 void import_arm_run_mesh_append(char *path) {
@@ -1044,16 +1115,25 @@ void import_arm_run_mesh_append(char *path) {
 	if (b == NULL) {
 		return;
 	}
-	project_t *project = import_arm_decode_project(b);
+	void      *blob    = NULL;
+	project_t *project = import_arm_decode_project(b, &blob);
 	import_arm_close_blob(path, b, mapped);
-	import_arm_run_mesh_append_from_project(project, path, NULL, NULL);
+	if (import_arm_run_mesh_append_from_project(project, path, NULL, NULL)) {
+		import_arm_track_extra_blob(blob);
+		if (project != NULL && (void *)project != blob) {
+			free(project);
+		}
+	}
+	else {
+		import_arm_free_decoded(project, blob);
+	}
 }
 
 void import_arm_run_material_from_project(project_t *project, char *path) {
 	import_arm_import_materials(project, path, NULL, true);
 }
 
-void import_arm_append(project_t *project, char *path, i32_array_t *mesh_selected, i32_array_t *material_selected) {
+void import_arm_append(project_t *project, void *blob, char *path, i32_array_t *mesh_selected, i32_array_t *material_selected) {
 	i32_array_t *src_to_dest_mat = NULL;
 	i32          mat_base        = g_project->_->materials->length;
 
@@ -1083,11 +1163,21 @@ void import_arm_append(project_t *project, char *path, i32_array_t *mesh_selecte
 		array_delete(to_import);
 	}
 
+	bool kept_meshes = false;
 	if (project->mesh_datas != NULL && import_arm_has_selected(mesh_selected)) {
-		import_arm_run_mesh_append_from_project(project, path, mesh_selected, src_to_dest_mat);
+		kept_meshes = import_arm_run_mesh_append_from_project(project, path, mesh_selected, src_to_dest_mat);
 	}
 	if (src_to_dest_mat != NULL) {
 		array_delete(src_to_dest_mat);
+	}
+	if (kept_meshes) {
+		import_arm_track_extra_blob(blob);
+		if (project != NULL && (void *)project != blob) {
+			free(project);
+		}
+	}
+	else {
+		import_arm_free_decoded(project, blob);
 	}
 	data_delete_blob(path);
 }
@@ -1133,18 +1223,21 @@ void import_arm_run_project(char *path) {
 		return;
 	}
 	project_t *project;
+	void      *project_blob   = NULL;
 	bool       import_as_mesh = false;
 	if (!import_arm_has_version(b)) {
 		import_as_mesh      = true;
 		scene_t *scene_raw  = armpack_decode(b);
 		project             = calloc(1, sizeof(project_t));
 		project->mesh_datas = scene_raw->mesh_datas;
+		project_blob        = scene_raw;
 	}
 	else if (import_arm_is_old(b)) {
 		project = import_arm_from_old(b);
 	}
 	else {
-		project = armpack_decode(b);
+		project      = armpack_decode(b);
+		project_blob = project;
 	}
 	import_arm_close_blob(path, b, mapped);
 
@@ -1161,6 +1254,7 @@ void import_arm_run_project(char *path) {
 		else if (project->swatches != NULL) {
 			import_arm_run_swatches_from_project(project, path, false);
 		}
+		import_arm_free_decoded(project, project_blob);
 		return;
 	}
 
@@ -1179,6 +1273,11 @@ void import_arm_run_project(char *path) {
 	}
 	import_arm_progress_unpacked = 0;
 
+	void *old_project_blob = NULL;
+	if (!import_as_mesh) {
+		old_project_blob        = import_arm_project_blob;
+		import_arm_project_blob = NULL;
+	}
 	project_new(import_as_mesh);
 	g_project->_->filepath = string_copy(path);
 	ui_files_filename      = string_copy(substring(path, string_last_index_of(path, PATH_SEP) + 1, string_last_index_of(path, ".")));
@@ -1191,6 +1290,8 @@ void import_arm_run_project(char *path) {
 	// Import as mesh instead
 	if (import_as_mesh) {
 		import_arm_run_mesh(project);
+		import_arm_track_extra_blob(project_blob);
+		free(project);
 		return;
 	}
 
@@ -1236,6 +1337,11 @@ void import_arm_run_project(char *path) {
 		g_project->envmap = path_normalize(g_project->envmap);
 	}
 
+	g_context->pathtrace_mode        = g_project->pathtrace_mode;
+	render_path_raytrace_fog_density = g_project->fog_density;
+	render_path_raytrace_fog_color   = (u32)g_project->fog_color;
+	render_path_raytrace_dof         = g_project->camera_dof;
+
 	if (g_project->camera_world != NULL) {
 		scene_camera->base->transform->local = mat4_from_f32_array(g_project->camera_world, 0);
 		transform_decompose(scene_camera->base->transform);
@@ -1276,7 +1382,8 @@ void import_arm_run_project(char *path) {
 		images[i].abs = abs;
 	}
 
-	i32 decoded_end = 0;
+	bool envmap_found = false;
+	i32  decoded_end  = 0;
 	for (i32 i = 0; i < image_count; ++i) {
 		if (i == decoded_end) {
 			decoded_end = import_arm_decode_images(images, i, image_count);
@@ -1300,12 +1407,20 @@ void import_arm_run_project(char *path) {
 		if (any_map_get(data_cached_textures, abs) == NULL && !iron_file_exists(abs)) {
 			import_arm_make_pink(abs);
 		}
-		bool hdr_as_envmap = path_has_ext(abs, "hdr") && g_project->envmap != NULL && string_equals(g_project->envmap, path_normalize(abs));
+		bool missing       = !im->decoded && !iron_file_exists(abs);
+		bool hdr_as_envmap = !missing && path_has_ext(abs, "hdr") && g_project->envmap != NULL && string_equals(g_project->envmap, path_normalize(abs));
+		if (hdr_as_envmap) {
+			envmap_found = true;
+		}
 		import_texture_run(abs, hdr_as_envmap);
 		progress_loaded++;
 		ui_header_draw_progress(0.1 + 0.7 * (0.8 * import_arm_progress_unpacked / (f32)progress_bytes + 0.2 * progress_loaded / (f32)progress_assets));
 	}
 	free(images);
+	bool envmap_missing = g_project->envmap != NULL && !envmap_found;
+	if (envmap_missing) {
+		g_project->envmap = NULL;
+	}
 
 	if (g_project->font_assets != NULL) {
 		for (i32 i = 0; i < g_project->font_assets->length; ++i) {
@@ -1394,6 +1509,9 @@ void import_arm_run_project(char *path) {
 		slot_layer_t *l = g_project->_->layers->buffer[i];
 		slot_layer_unload(l);
 	}
+	armpack_free(old_project_blob);
+	import_arm_free_blobs();
+	import_arm_project_blob             = project_blob;
 	g_project->_->layers                = any_array_create_from_raw((void *[]){}, 0);
 	i32                     layer_count = g_project->layer_datas->length;
 	import_arm_layer_job_t *layer_jobs  = calloc(layer_count > 0 ? layer_count * 4 : 1, sizeof(import_arm_layer_job_t));
@@ -1437,12 +1555,8 @@ void import_arm_run_project(char *path) {
 					l->texpaint_sculpt = render_path_create_render_target(t)->_image;
 
 					u32 ssz                 = (u32)ld->res * ld->res * 4 * 4;
-					layer_jobs[job_count++] = (import_arm_layer_job_t){.compressed = ld->texpaint_sculpt,
-					                                                   .target     = l->texpaint_sculpt,
-					                                                   .res        = ld->res,
-					                                                   .size       = ssz,
-					                                                   .format     = GPU_TEXTURE_FORMAT_RGBA128,
-					                                                   .is_sculpt  = true};
+					layer_jobs[job_count++] = (import_arm_layer_job_t){
+					    .compressed = ld->texpaint_sculpt, .target = l->texpaint_sculpt, .res = ld->res, .size = ssz, .format = GPU_TEXTURE_FORMAT_RGBA128};
 					if (ssz > max_size)
 						max_size = ssz;
 				}
@@ -1572,6 +1686,18 @@ void import_arm_run_project(char *path) {
 		if (!is_group) {
 			l->fill_material = ld->fill_material > -1 ? g_project->_->materials->buffer[ld->fill_material] : NULL;
 			l->path_material = ld->path_material > -1 ? g_project->_->materials->buffer[ld->path_material] : NULL;
+			if (ld->texpaint != NULL && ((buffer_t *)ld->texpaint)->capacity > 0) {
+				array_free(ld->texpaint);
+			}
+			if (ld->texpaint_nor != NULL && ((buffer_t *)ld->texpaint_nor)->capacity > 0) {
+				array_free(ld->texpaint_nor);
+			}
+			if (ld->texpaint_pack != NULL && ((buffer_t *)ld->texpaint_pack)->capacity > 0) {
+				array_free(ld->texpaint_pack);
+			}
+			if (ld->texpaint_sculpt != NULL && ((buffer_t *)ld->texpaint_sculpt)->capacity > 0) {
+				array_free(ld->texpaint_sculpt);
+			}
 		}
 	}
 
@@ -1650,7 +1776,9 @@ void import_arm_run_project(char *path) {
 	}
 
 	ui_header_draw_progress(1.0);
-	sys_notify_on_next_frame(&import_arm_run_project_on_next_frame, NULL);
+	if (!envmap_missing) {
+		sys_notify_on_next_frame(&import_arm_run_project_on_next_frame, NULL);
+	}
 
 	base_update_tools();
 	ui_dock_redraw(TAB_AREA_SIDEBAR0);
@@ -1666,18 +1794,22 @@ void import_arm_run_material(char *path) {
 		return;
 	}
 	project_t *project;
+	void      *blob = NULL;
 	if (import_arm_is_old(b)) {
 		project = import_arm_from_old(b);
 	}
 	else {
 		project = armpack_decode(b);
+		blob    = project;
 	}
 	import_arm_close_blob(path, b, mapped);
 
 	if (project->version == NULL) {
+		armpack_free(blob);
 		return;
 	}
 	import_arm_run_material_from_project(project, path);
+	armpack_free(blob);
 }
 
 void import_arm_run_brush(char *path) {
@@ -1689,9 +1821,11 @@ void import_arm_run_brush(char *path) {
 	project_t *project = armpack_decode(b);
 	import_arm_close_blob(path, b, mapped);
 	if (project->version == NULL) {
+		armpack_free(project);
 		return;
 	}
 	import_arm_run_brush_from_project(project, path);
+	armpack_free(project);
 }
 
 void import_arm_run_brush_from_project(project_t *project, char *path) {
@@ -1709,10 +1843,12 @@ void import_arm_run_brush_from_project(project_t *project, char *path) {
 			abs = string_copy(path_normalize(abs));
 			import_arm_unpack_asset(project, abs, file, true);
 		}
+		bool missing = false;
 		if (any_map_get(data_cached_textures, abs) == NULL && !iron_file_exists(abs)) {
 			import_arm_make_pink(abs);
+			missing = true;
 		}
-		import_texture_run(abs, true);
+		import_texture_run(abs, !missing);
 	}
 
 	slot_brush_t_array_t *imported = any_array_create_from_raw((void *[]){}, 0);
@@ -1741,9 +1877,11 @@ void import_arm_run_swatches(char *path, bool replace_existing) {
 	project_t *project = armpack_decode(b);
 	import_arm_close_blob(path, b, mapped);
 	if (project->version == NULL) {
+		armpack_free(project);
 		return;
 	}
 	import_arm_run_swatches_from_project(project, path, replace_existing);
+	armpack_free(project);
 }
 
 bool import_arm_has_version(buffer_t *b) {

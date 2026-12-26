@@ -49,7 +49,7 @@ void base_save_window_rect() {
 	config_save();
 }
 
-void base_save_and_quit_callback(bool save) {
+static void base_save_and_quit_run(bool save) {
 	if (viewport_recording) {
 		viewport_capture_video_end();
 	}
@@ -62,19 +62,49 @@ void base_save_and_quit_callback(bool save) {
 	}
 }
 
+#ifdef IRON_LINUX
+static void base_save_and_quit_box_draw() {
+	ui_text(tr("Project has been modified, save changes?"), UI_ALIGN_LEFT, 0x00000000);
+	ui_end_element();
+	ui_row2();
+	if (ui_button(tr("No"), UI_ALIGN_CENTER, "")) {
+		ui_box_hide();
+		base_save_and_quit_run(false);
+	}
+	if (ui_icon_button(tr("Yes"), ICON_SAVE, UI_ALIGN_CENTER)) {
+		ui_box_hide();
+		base_save_and_quit_run(true);
+	}
+}
+#endif
+
+void base_save_and_quit_callback(bool save) {
+#ifdef IRON_LINUX
+	if (!save && string_index_of(sys_title(), string("* - %s", manifest_title)) >= 0) {
+		ui_box_show_custom(&base_save_and_quit_box_draw, 400, 160, NULL, true, tr("Save Changes?"));
+		iron_delay_idle_sleep();
+		base_redraw_ui();
+		return;
+	}
+#endif
+	base_save_and_quit_run(save);
+}
+
 void base_material_dropped_export(char *path) {
 	export_arm_run_material(path);
 	tab_browser_refresh = true;
 }
 
 bool base_is_dragging_material() {
-	// Exported materials carry an RGBA64 icon in the browser
-	return base_drag_material != NULL || (base_drag_file != NULL && path_has_ext(base_drag_file, "arm") && base_drag_file_icon != NULL &&
-	                                      base_drag_file_icon->format == GPU_TEXTURE_FORMAT_RGBA64);
+	// Exported materials carry an RGBA64 icon in the browser, cloud materials are .arm files under cloud
+	return base_drag_material != NULL ||
+	       (base_drag_file != NULL && path_has_ext(base_drag_file, "arm") &&
+	        (starts_with(base_drag_file, "cloud") || (base_drag_file_icon != NULL && base_drag_file_icon->format == GPU_TEXTURE_FORMAT_RGBA64)));
 }
 
 mesh_object_t *base_drop_object() {
-	if (g_project->_->paint_objects->length <= 1 || g_context->layer_filter != 0 || !context_in_3d_view()) {
+	bool object_override = g_config->tools == TOOLS_OBJECT && base_is_dragging_material();
+	if ((!object_override && (g_project->_->paint_objects->length <= 1 || g_context->layer_filter != 0)) || !context_in_3d_view()) {
 		return NULL;
 	}
 	return ops_render_pick_object();
@@ -83,12 +113,17 @@ mesh_object_t *base_drop_object() {
 void base_material_dropped() {
 	// Material drag and dropped onto viewport or layers tab
 	if (context_in_3d_view()) {
-		uv_type_t uv_type   = keyboard_down("control") ? UV_TYPE_PROJECT : UV_TYPE_UVMAP;
-		mat4_t    decal_mat = uv_type == UV_TYPE_PROJECT ? ops_render_get_decal_mat() : mat4_nan();
-		// Dropped onto a mesh of a multi mesh project, fill only that mesh
-		mesh_object_t *o           = base_drop_object();
-		i32            object_mask = o != NULL ? array_index_of(g_project->_->paint_objects, o) + 1 : -1;
-		layers_create_fill_layer(uv_type, decal_mat, -1, object_mask);
+		mesh_object_t *o = base_drop_object();
+		if (g_config->tools == TOOLS_OBJECT) {
+			tab_meshes_assign_material(o, base_drag_material);
+		}
+		else {
+			uv_type_t uv_type   = keyboard_down("control") ? UV_TYPE_PROJECT : UV_TYPE_UVMAP;
+			mat4_t    decal_mat = uv_type == UV_TYPE_PROJECT ? ops_render_get_decal_mat() : mat4_nan();
+			// Dropped onto a mesh of a multi mesh project, fill only that mesh
+			i32 object_mask = o != NULL ? array_index_of(g_project->_->paint_objects, o) + 1 : -1;
+			layers_create_fill_layer(uv_type, decal_mat, -1, object_mask);
+		}
 	}
 	if (context_in_layers() && tab_layers_can_drop_new_layer(g_context->drag_dest)) {
 		uv_type_t uv_type   = keyboard_down("control") ? UV_TYPE_PROJECT : UV_TYPE_UVMAP;
@@ -1022,6 +1057,31 @@ void base_apply_workspace() {
 		return;
 	}
 
+	if (preset == WORKSPACE_PRESET_VIEW_3D && config_on_create_default != NULL) {
+		config_t tmp    = *g_config;
+		tmp.window_w    = iron_window_width();
+		tmp.window_h    = iron_window_height();
+		tmp.layout_tabs = NULL;
+		config_on_create_default(&tmp);
+		if (tmp.layout_tabs != NULL && tmp.layout_tabs->length > 0) {
+			if (g_config->layout_tabs != NULL) {
+				g_config->layout_tabs->length = 0;
+				for (i32 i = 0; i < tmp.layout_tabs->length; ++i) {
+					i32_array_push(g_config->layout_tabs, tmp.layout_tabs->buffer[i]);
+				}
+				array_delete(tmp.layout_tabs);
+			}
+			else {
+				g_config->layout_tabs = tmp.layout_tabs;
+			}
+			g_config->header_pinned = tmp.header_pinned;
+			ui_dock_load();
+			base_resize();
+			ui_dock_save();
+			return;
+		}
+	}
+
 	// Reset the layout to the preset
 	ui_dock_set_preset(true);
 	ui_dock_reset();
@@ -1085,6 +1145,8 @@ void base_update_tools() {
 	if (ui_toolbar_handle != NULL) {
 		ui_toolbar_handle->redraws = 2;
 	}
+	tab_timeline_sync();
+	ui_dock_redraw(TAB_AREA_STATUS);
 
 	if (g_config->tools == TOOLS_OBJECT) {
 		context_select_tool(TOOL_TYPE_CURSOR);

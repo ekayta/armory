@@ -225,8 +225,8 @@ bool path_isabs(char *p) {
 }
 
 static char *_path_resolve(char *base, char *relative) {
-	any_array_t *stack = string_split(base, "/");
-	any_array_t *parts = string_split(relative, "/");
+	any_array_t *stack = string_split(path_slashes(base), "/");
+	any_array_t *parts = string_split(path_slashes(relative), "/");
 	for (int i = 0; i < parts->length; ++i) {
 		if (strcmp(parts->buffer[i], ".") == 0) {
 			continue;
@@ -350,6 +350,16 @@ bool fs_exists(char *p) {
 bool fs_isdir(char *p) {
 	struct stat st;
 	return stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR;
+}
+
+bool fs_islink(char *p) {
+#if defined(_WIN32)
+	(void)p;
+	return false;
+#else
+	struct stat st;
+	return lstat(p, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
 }
 
 double fs_mtime(char *p) {

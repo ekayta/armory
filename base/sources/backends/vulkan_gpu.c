@@ -84,6 +84,11 @@ static VkDeviceMemory          compute_ring_mem[GPU_FRAMES_IN_FLIGHT];
 static uint8_t                *compute_ring_data[GPU_FRAMES_IN_FLIGHT];
 static uint32_t                compute_ring_offset = 0;
 static uint32_t                compute_ring_stride = 0;
+static VkBuffer                vb_staging_buf[GPU_FRAMES_IN_FLIGHT];
+static VkDeviceMemory          vb_staging_mem[GPU_FRAMES_IN_FLIGHT];
+static uint8_t                *vb_staging_data[GPU_FRAMES_IN_FLIGHT];
+static VkDeviceSize            vb_staging_cap[GPU_FRAMES_IN_FLIGHT];
+static VkDeviceSize            vb_staging_off[GPU_FRAMES_IN_FLIGHT];
 
 static void compute_frame_reset(void);
 
@@ -588,11 +593,24 @@ static void create_swapchain() {
 		swapchain_info.compositeAlpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
 	}
 
+	VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+	if (!window_vsync) {
+		for (uint32_t i = 0; i < present_mode_count; ++i) {
+			if (present_modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
+				present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+				break;
+			}
+			if (present_modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+				present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+			}
+		}
+	}
+
 	swapchain_info.imageArrayLayers      = 1;
 	swapchain_info.imageSharingMode      = VK_SHARING_MODE_EXCLUSIVE;
 	swapchain_info.queueFamilyIndexCount = 0;
 	swapchain_info.pQueueFamilyIndices   = NULL;
-	swapchain_info.presentMode           = window_vsync ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
+	swapchain_info.presentMode           = present_mode;
 	swapchain_info.oldSwapchain          = old_swapchain;
 	swapchain_info.clipped               = true;
 
@@ -1243,13 +1261,19 @@ void gpu_execute_and_wait() {
 
 	if (gpu_in_use) {
 		vkCmdBeginRendering(command_buffer, &current_rendering_info);
-		vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, current_pipeline->impl.pipeline);
-		VkBuffer     buffers[1];
-		VkDeviceSize offsets[1];
-		buffers[0] = current_vb->impl.buf;
-		offsets[0] = (VkDeviceSize)(0);
-		vkCmdBindVertexBuffers(command_buffer, 0, 1, buffers, offsets);
-		vkCmdBindIndexBuffer(command_buffer, current_ib->impl.buf, 0, VK_INDEX_TYPE_UINT32);
+		if (current_pipeline != NULL) {
+			vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, current_pipeline->impl.pipeline);
+		}
+		if (current_vb != NULL && current_vb->impl.buf != NULL) {
+			VkBuffer     buffers[1];
+			VkDeviceSize offsets[1];
+			buffers[0] = current_vb->impl.buf;
+			offsets[0] = (VkDeviceSize)(0);
+			vkCmdBindVertexBuffers(command_buffer, 0, 1, buffers, offsets);
+		}
+		if (current_ib != NULL && current_ib->impl.buf != NULL) {
+			vkCmdBindIndexBuffer(command_buffer, current_ib->impl.buf, 0, VK_INDEX_TYPE_UINT32);
+		}
 		vkCmdSetViewport(command_buffer, 0, 1, &current_viewport);
 		vkCmdSetScissor(command_buffer, 0, 1, &current_scissor);
 	}
@@ -1299,6 +1323,7 @@ void gpu_present_internal() {
 		fences_pending[gpu_frame_index] = false;
 	}
 	compute_frame_reset();
+	vb_staging_off[gpu_frame_index] = 0;
 
 	vkResetCommandBuffer(command_buffer, 0);
 	VkCommandBufferBeginInfo begin_info = {
@@ -2390,39 +2415,124 @@ void _gpu_buffer_init(VkBuffer *buf, VkDeviceMemory *mem, VkDeviceSize size, uin
 	}
 	VkResult result = vkAllocateMemory(device, &mem_alloc, NULL, mem);
 
-	if (result != VK_SUCCESS && gpu_cleanup_pending()) {
+	if (result != VK_SUCCESS && (buffers_to_destroy_count > 0 || gpu_cleanup_pending())) {
+		vkDestroyBuffer(device, *buf, NULL);
+		*buf = NULL;
+		*mem = VK_NULL_HANDLE;
 		gpu_execute_and_wait();
+		vkQueueWaitIdle(queue);
 		gpu_cleanup_internal();
 		gpu_cleanup();
 		_gpu_buffer_init(buf, mem, size, usage, memory_requirements);
+		return;
+	}
+	if (result != VK_SUCCESS) {
+		vkDestroyBuffer(device, *buf, NULL);
+		*buf = NULL;
+		*mem = VK_NULL_HANDLE;
 		return;
 	}
 
 	vkBindBufferMemory(device, *buf, *mem, 0);
 }
 
-void _gpu_buffer_copy(VkBuffer dest, VkBuffer source, VkDeviceSize size) {
+#define VB_STAGING_INIT_CAP (16 * 1024 * 1024)
+#define VB_STAGING_MAX_CAP  (64 * 1024 * 1024)
+
+static void *vb_staging_alloc(VkDeviceSize size, VkBuffer *out_buf, VkDeviceMemory *out_mem, VkDeviceSize *out_off) {
+	*out_mem = VK_NULL_HANDLE;
+	if (size > VB_STAGING_MAX_CAP) {
+		*out_buf = NULL;
+		*out_off = 0;
+		_gpu_buffer_init(out_buf, out_mem, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		if (*out_mem == VK_NULL_HANDLE) {
+			return NULL;
+		}
+		void *p = NULL;
+		vkMapMemory(device, *out_mem, 0, size, 0, &p);
+		return p;
+	}
+	VkDeviceSize off = (vb_staging_off[gpu_frame_index] + 255) & ~(VkDeviceSize)255;
+	if (off + size > vb_staging_cap[gpu_frame_index]) {
+		if (vb_staging_buf[gpu_frame_index] != NULL && size <= vb_staging_cap[gpu_frame_index] &&
+		    (vb_staging_cap[gpu_frame_index] >= VB_STAGING_MAX_CAP || off + size > VB_STAGING_MAX_CAP)) {
+			// Staging ring is at cap: flush pending copies on this frame and reuse the ring from offset 0
+			gpu_execute_and_wait();
+			off = 0;
+		}
+		else {
+			if (vb_staging_buf[gpu_frame_index] != NULL) {
+				vkUnmapMemory(device, vb_staging_mem[gpu_frame_index]);
+				queue_buffer_destroy(vb_staging_buf[gpu_frame_index], vb_staging_mem[gpu_frame_index]);
+				vb_staging_buf[gpu_frame_index] = NULL;
+				vb_staging_mem[gpu_frame_index] = VK_NULL_HANDLE;
+			}
+			VkDeviceSize cap = vb_staging_cap[gpu_frame_index] ? vb_staging_cap[gpu_frame_index] * 2 : (VkDeviceSize)VB_STAGING_INIT_CAP;
+			while (cap < size && cap < VB_STAGING_MAX_CAP) {
+				cap *= 2;
+			}
+			if (cap > VB_STAGING_MAX_CAP) {
+				cap = VB_STAGING_MAX_CAP;
+			}
+			_gpu_buffer_init(&vb_staging_buf[gpu_frame_index], &vb_staging_mem[gpu_frame_index], cap, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+			                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			vkMapMemory(device, vb_staging_mem[gpu_frame_index], 0, cap, 0, (void **)&vb_staging_data[gpu_frame_index]);
+			vb_staging_cap[gpu_frame_index] = cap;
+			off                             = 0;
+		}
+	}
+	*out_buf                        = vb_staging_buf[gpu_frame_index];
+	*out_off                        = off;
+	vb_staging_off[gpu_frame_index] = off + size;
+	return vb_staging_data[gpu_frame_index] + off;
+}
+
+static void _gpu_buffer_copy_offset(VkBuffer dest, VkBuffer source, VkDeviceSize src_offset, VkDeviceSize size, bool pre_barrier) {
 	if (gpu_in_use) {
 		vkCmdEndRendering(command_buffer);
 	}
+	bool                 raytrace = gpu_raytrace_supported();
+	VkPipelineStageFlags rw_stage =
+	    VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | (raytrace ? VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
+	VkAccessFlags rw_access = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+	                          (raytrace ? VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_SHADER_READ_BIT : 0);
+	if (pre_barrier) {
+		VkBufferMemoryBarrier pre = {
+		    .sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+		    .srcAccessMask       = rw_access,
+		    .dstAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer              = dest,
+		    .offset              = 0,
+		    .size                = VK_WHOLE_SIZE,
+		};
+		vkCmdPipelineBarrier(command_buffer, rw_stage, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 1, &pre, 0, NULL);
+	}
 	VkBufferCopy copy_region = {
-	    .size = size,
+	    .srcOffset = src_offset,
+	    .dstOffset = 0,
+	    .size      = size,
 	};
 	vkCmdCopyBuffer(command_buffer, source, dest, 1, &copy_region);
 	VkBufferMemoryBarrier buf_barrier = {
 	    .sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
 	    .srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT,
-	    .dstAccessMask       = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT,
+	    .dstAccessMask       = rw_access,
 	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
 	    .buffer              = dest,
 	    .offset              = 0,
 	    .size                = VK_WHOLE_SIZE,
 	};
-	vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, NULL, 1, &buf_barrier, 0, NULL);
+	vkCmdPipelineBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, rw_stage, 0, 0, NULL, 1, &buf_barrier, 0, NULL);
 	if (gpu_in_use) {
 		vkCmdBeginRendering(command_buffer, &current_rendering_info);
 	}
+}
+
+void _gpu_buffer_copy(VkBuffer dest, VkBuffer source, VkDeviceSize size) {
+	_gpu_buffer_copy_offset(dest, source, 0, size, false);
 }
 
 void gpu_vertex_buffer_init(gpu_buffer_t *buffer, uint32_t count, gpu_vertex_structure_t *structure) {
@@ -2432,28 +2542,28 @@ void gpu_vertex_buffer_init(gpu_buffer_t *buffer, uint32_t count, gpu_vertex_str
 		gpu_vertex_element_t element = structure->elements[i];
 		buffer->stride += gpu_vertex_data_size(element.data);
 	}
-	buffer->start        = 0;
-	buffer->cpu_write    = false;
-	buffer->impl.buf     = NULL;
-	buffer->impl.cpu_buf = NULL;
+	buffer->start            = 0;
+	buffer->cpu_write        = false;
+	buffer->impl.buf         = NULL;
+	buffer->impl.cpu_buf     = NULL;
+	buffer->impl.cpu_mem     = VK_NULL_HANDLE;
+	buffer->impl.staging_off = 0;
+	buffer->impl.alloc_size  = 0;
 }
 
 void *gpu_vertex_buffer_lock(gpu_buffer_t *buffer) {
+	VkDeviceSize size = gpu_buffer_alloc_size(buffer->count, buffer->stride);
 	if (buffer->cpu_write) {
-		if (buffer->impl.buf == NULL) {
-			_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, gpu_buffer_alloc_size(buffer->count, buffer->stride), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+		if (buffer->impl.buf == NULL || size > buffer->impl.alloc_size) {
+			_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
 			                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			buffer->impl.alloc_size = size;
 		}
 		void *p;
-		vkMapMemory(device, buffer->impl.mem, 0, gpu_buffer_alloc_size(buffer->count, buffer->stride), 0, (void **)&p);
+		vkMapMemory(device, buffer->impl.mem, 0, size, 0, (void **)&p);
 		return p;
 	}
-
-	_gpu_buffer_init(&buffer->impl.cpu_buf, &buffer->impl.cpu_mem, gpu_buffer_alloc_size(buffer->count, buffer->stride), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-	                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-	void *p;
-	vkMapMemory(device, buffer->impl.cpu_mem, 0, gpu_buffer_alloc_size(buffer->count, buffer->stride), 0, (void **)&p);
-	return p;
+	return vb_staging_alloc(size, &buffer->impl.cpu_buf, &buffer->impl.cpu_mem, &buffer->impl.staging_off);
 }
 
 void gpu_vertex_buffer_unlock(gpu_buffer_t *buffer) {
@@ -2462,39 +2572,56 @@ void gpu_vertex_buffer_unlock(gpu_buffer_t *buffer) {
 		vkUnmapMemory(device, buffer->impl.mem);
 		return;
 	}
-
-	_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, gpu_buffer_alloc_size(buffer->count, buffer->stride),
-	                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	vkUnmapMemory(device, buffer->impl.cpu_mem);
-	_gpu_buffer_copy(buffer->impl.buf, buffer->impl.cpu_buf, gpu_buffer_alloc_size(buffer->count, buffer->stride));
-	queue_buffer_destroy(buffer->impl.cpu_buf, buffer->impl.cpu_mem);
+	VkDeviceSize size  = gpu_buffer_alloc_size(buffer->count, buffer->stride);
+	bool         reuse = buffer->impl.buf != NULL && size <= buffer->impl.alloc_size;
+	if (!reuse) {
+		VkDeviceSize alloc = buffer->impl.buf != NULL ? size + size / 16 : size;
+		_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, alloc, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+		                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		buffer->impl.alloc_size = alloc;
+	}
+	_gpu_buffer_copy_offset(buffer->impl.buf, buffer->impl.cpu_buf, buffer->impl.staging_off, size, reuse);
+	if (buffer->impl.cpu_mem != VK_NULL_HANDLE) {
+		vkUnmapMemory(device, buffer->impl.cpu_mem);
+		queue_buffer_destroy(buffer->impl.cpu_buf, buffer->impl.cpu_mem);
+	}
 	buffer->impl.cpu_buf = NULL;
 	buffer->impl.cpu_mem = VK_NULL_HANDLE;
 }
 
 void gpu_index_buffer_init(gpu_buffer_t *buffer, uint32_t count) {
-	buffer->count        = count;
-	buffer->stride       = sizeof(uint32_t);
-	buffer->cpu_write    = false;
-	buffer->impl.buf     = NULL;
-	buffer->impl.cpu_buf = NULL;
+	buffer->count            = count;
+	buffer->stride           = sizeof(uint32_t);
+	buffer->cpu_write        = false;
+	buffer->impl.buf         = NULL;
+	buffer->impl.cpu_buf     = NULL;
+	buffer->impl.cpu_mem     = VK_NULL_HANDLE;
+	buffer->impl.staging_off = 0;
+	buffer->impl.alloc_size  = 0;
 }
 
 void *gpu_index_buffer_lock(gpu_buffer_t *buffer) {
-	_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, gpu_buffer_alloc_size(buffer->count, buffer->stride), VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-	                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-	void *p;
-	vkMapMemory(device, buffer->impl.mem, 0, gpu_buffer_alloc_size(buffer->count, buffer->stride), 0, (void **)&p);
-	return p;
+	VkDeviceSize size = gpu_buffer_alloc_size(buffer->count, buffer->stride);
+	return vb_staging_alloc(size, &buffer->impl.cpu_buf, &buffer->impl.cpu_mem, &buffer->impl.staging_off);
 }
 
 void gpu_index_buffer_unlock(gpu_buffer_t *buffer) {
-	buffer->version = ++gpu_buffer_versions;
-	vkUnmapMemory(device, buffer->impl.mem);
-	VkBuffer upload_buffer = buffer->impl.buf;
-	_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, gpu_buffer_alloc_size(buffer->count, buffer->stride),
-	                 VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	_gpu_buffer_copy(buffer->impl.buf, upload_buffer, gpu_buffer_alloc_size(buffer->count, buffer->stride));
+	buffer->version    = ++gpu_buffer_versions;
+	VkDeviceSize size  = gpu_buffer_alloc_size(buffer->count, buffer->stride);
+	bool         reuse = buffer->impl.buf != NULL && size <= buffer->impl.alloc_size;
+	if (!reuse) {
+		VkDeviceSize alloc = buffer->impl.buf != NULL ? size + size / 16 : size;
+		_gpu_buffer_init(&buffer->impl.buf, &buffer->impl.mem, alloc, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+		                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		buffer->impl.alloc_size = alloc;
+	}
+	_gpu_buffer_copy_offset(buffer->impl.buf, buffer->impl.cpu_buf, buffer->impl.staging_off, size, reuse);
+	if (buffer->impl.cpu_mem != VK_NULL_HANDLE) {
+		vkUnmapMemory(device, buffer->impl.cpu_mem);
+		queue_buffer_destroy(buffer->impl.cpu_buf, buffer->impl.cpu_mem);
+	}
+	buffer->impl.cpu_buf = NULL;
+	buffer->impl.cpu_mem = VK_NULL_HANDLE;
 }
 
 void gpu_constant_buffer_init(gpu_buffer_t *buffer, uint32_t size) {
@@ -2516,7 +2643,18 @@ void gpu_constant_buffer_unlock(gpu_buffer_t *buffer) {
 	buffer->data = NULL;
 }
 
+static VkBuffer vb_buf_last[GPU_RAYTRACE_MAX_OBJECTS];
+static VkBuffer ib_buf_last[GPU_RAYTRACE_MAX_OBJECTS];
+
 void gpu_buffer_destroy_internal(gpu_buffer_t *buffer) {
+	for (int i = 0; i < GPU_RAYTRACE_MAX_OBJECTS; ++i) {
+		if (vb_buf_last[i] == buffer->impl.buf) {
+			vb_buf_last[i] = VK_NULL_HANDLE;
+		}
+		if (ib_buf_last[i] == buffer->impl.buf) {
+			ib_buf_last[i] = VK_NULL_HANDLE;
+		}
+	}
 	vkFreeMemory(device, buffer->impl.mem, NULL);
 	vkDestroyBuffer(device, buffer->impl.buf, NULL);
 }
@@ -2566,16 +2704,24 @@ static gpu_texture_t                *texrank;
 static gpu_texture_t                *texenv_cdf;
 static gpu_texture_t                *geometry_tex[GPU_RAYTRACE_MAX_OBJECTS][3]; // NULL uses the shared textures
 static gpu_buffer_t                 *vb[GPU_RAYTRACE_MAX_OBJECTS];
-static gpu_buffer_t                 *vb_last[GPU_RAYTRACE_MAX_OBJECTS];
 static uint32_t                      vb_version_last[GPU_RAYTRACE_MAX_OBJECTS];
 static gpu_buffer_t                 *ib[GPU_RAYTRACE_MAX_OBJECTS];
 static uint32_t                      ib_version_last[GPU_RAYTRACE_MAX_OBJECTS];
-static int                           vb_count      = 0;
-static int                           vb_count_last = 0;
+static VkDeviceSize                  blas_cap[GPU_RAYTRACE_MAX_OBJECTS];
+static VkDeviceSize                  tlas_cap       = 0;
+static VkDeviceSize                  instances_cap  = 0;
+static VkBuffer                      as_scratch_buf = VK_NULL_HANDLE;
+static VkDeviceMemory                as_scratch_mem = VK_NULL_HANDLE;
+static VkDeviceSize                  as_scratch_cap = 0;
+static VkCommandBuffer               as_cmd_buf     = VK_NULL_HANDLE;
+static VkFence                       as_fence       = VK_NULL_HANDLE;
+static int                           vb_count       = 0;
+static int                           vb_count_last  = 0;
 static inst_t                        instances[16384];
 static int                           instances_count   = 0;
 static VkBuffer                      instance_data_buf = VK_NULL_HANDLE;
 static VkDeviceMemory                instance_data_mem = VK_NULL_HANDLE;
+static VkDeviceSize                  instance_data_cap = 0;
 
 static PFN_vkGetBufferDeviceAddressKHR                _vkGetBufferDeviceAddressKHR                = NULL;
 static PFN_vkCreateAccelerationStructureKHR           _vkCreateAccelerationStructureKHR           = NULL;
@@ -3184,34 +3330,73 @@ void gpu_raytrace_acceleration_structure_add(gpu_acceleration_structure_t *accel
 
 void _gpu_raytrace_acceleration_structure_destroy_bottom(gpu_acceleration_structure_t *accel) {
 	for (int i = 0; i < vb_count_last; ++i) {
-		_vkDestroyAccelerationStructureKHR(device, accel->impl.bottom_level_acceleration_structure[i], NULL);
-		vkFreeMemory(device, accel->impl.bottom_level_mem[i], NULL);
-		vkDestroyBuffer(device, accel->impl.bottom_level_buffer[i], NULL);
+		if (accel->impl.bottom_level_acceleration_structure[i] != VK_NULL_HANDLE) {
+			_vkDestroyAccelerationStructureKHR(device, accel->impl.bottom_level_acceleration_structure[i], NULL);
+			accel->impl.bottom_level_acceleration_structure[i] = VK_NULL_HANDLE;
+		}
+		if (accel->impl.bottom_level_mem[i] != VK_NULL_HANDLE) {
+			vkFreeMemory(device, accel->impl.bottom_level_mem[i], NULL);
+			accel->impl.bottom_level_mem[i] = VK_NULL_HANDLE;
+		}
+		if (accel->impl.bottom_level_buffer[i] != VK_NULL_HANDLE) {
+			vkDestroyBuffer(device, accel->impl.bottom_level_buffer[i], NULL);
+			accel->impl.bottom_level_buffer[i] = VK_NULL_HANDLE;
+		}
+		blas_cap[i] = 0;
 	}
 }
 
 void _gpu_raytrace_acceleration_structure_destroy_top(gpu_acceleration_structure_t *accel) {
-	_vkDestroyAccelerationStructureKHR(device, accel->impl.top_level_acceleration_structure, NULL);
-	vkFreeMemory(device, accel->impl.top_level_mem, NULL);
-	vkDestroyBuffer(device, accel->impl.top_level_buffer, NULL);
-	vkFreeMemory(device, accel->impl.instances_mem, NULL);
-	vkDestroyBuffer(device, accel->impl.instances_buffer, NULL);
+	if (accel->impl.top_level_acceleration_structure != VK_NULL_HANDLE) {
+		_vkDestroyAccelerationStructureKHR(device, accel->impl.top_level_acceleration_structure, NULL);
+		accel->impl.top_level_acceleration_structure = VK_NULL_HANDLE;
+	}
+	if (accel->impl.top_level_mem != VK_NULL_HANDLE) {
+		vkFreeMemory(device, accel->impl.top_level_mem, NULL);
+		accel->impl.top_level_mem = VK_NULL_HANDLE;
+	}
+	if (accel->impl.top_level_buffer != VK_NULL_HANDLE) {
+		vkDestroyBuffer(device, accel->impl.top_level_buffer, NULL);
+		accel->impl.top_level_buffer = VK_NULL_HANDLE;
+	}
+	tlas_cap = 0;
+	if (accel->impl.instances_mem != VK_NULL_HANDLE) {
+		vkFreeMemory(device, accel->impl.instances_mem, NULL);
+		accel->impl.instances_mem = VK_NULL_HANDLE;
+	}
+	if (accel->impl.instances_buffer != VK_NULL_HANDLE) {
+		vkDestroyBuffer(device, accel->impl.instances_buffer, NULL);
+		accel->impl.instances_buffer = VK_NULL_HANDLE;
+	}
+	instances_cap = 0;
 }
 
 static void create_instance_data() {
-	uint32_t size = instances_count * sizeof(rt_instance_data_t);
-	_gpu_buffer_init(&instance_data_buf, &instance_data_mem, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-	                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-	rt_instance_data_t *data;
-	vkMapMemory(device, instance_data_mem, 0, size, 0, (void **)&data);
-	for (int i = 0; i < instances_count; ++i) {
-		inst_t *inst          = &instances[i];
-		data[i].vertex_buffer = get_buffer_device_address(vb[inst->i]->impl.buf);
-		data[i].index_buffer  = get_buffer_device_address(ib[inst->i]->impl.buf);
-		data[i].stride        = vb[inst->i]->stride;
-		data[i].geometry      = inst->i;
+	VkDeviceSize size = (VkDeviceSize)instances_count * sizeof(rt_instance_data_t);
+	if (size > instance_data_cap || instance_data_buf == VK_NULL_HANDLE) {
+		if (instance_data_buf != VK_NULL_HANDLE) {
+			vkDestroyBuffer(device, instance_data_buf, NULL);
+			vkFreeMemory(device, instance_data_mem, NULL);
+			instance_data_buf = VK_NULL_HANDLE;
+			instance_data_mem = VK_NULL_HANDLE;
+		}
+		VkDeviceSize alloc_sz = size > 4096 ? size : 4096;
+		_gpu_buffer_init(&instance_data_buf, &instance_data_mem, (uint32_t)alloc_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+		                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		instance_data_cap = alloc_sz;
 	}
-	vkUnmapMemory(device, instance_data_mem);
+	if (size > 0) {
+		rt_instance_data_t *data;
+		vkMapMemory(device, instance_data_mem, 0, size, 0, (void **)&data);
+		for (int i = 0; i < instances_count; ++i) {
+			inst_t *inst          = &instances[i];
+			data[i].vertex_buffer = get_buffer_device_address(vb[inst->i]->impl.buf);
+			data[i].index_buffer  = get_buffer_device_address(ib[inst->i]->impl.buf);
+			data[i].stride        = vb[inst->i]->stride;
+			data[i].geometry      = inst->i;
+		}
+		vkUnmapMemory(device, instance_data_mem);
+	}
 }
 
 static void create_address_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkBuffer *buffer, VkDeviceMemory *memory) {
@@ -3240,160 +3425,165 @@ static void create_address_buffer(VkDeviceSize size, VkBufferUsageFlags usage, V
 	vkBindBufferMemory(device, *buffer, *memory, 0);
 }
 
-static void build_acceleration_structure(VkAccelerationStructureTypeKHR type, const VkAccelerationStructureGeometryKHR *geometry, uint32_t primitive_count,
-                                         VkAccelerationStructureKHR *structure, uint64_t *handle, VkBuffer *buffer, VkDeviceMemory *memory) {
-	VkAccelerationStructureBuildGeometryInfoKHR build_info = {
-	    .sType         = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
-	    .type          = type,
-	    .flags         = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
-	    .mode          = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
-	    .geometryCount = 1,
-	    .pGeometries   = geometry,
-	};
-
-	VkAccelerationStructureBuildSizesInfoKHR sizes = {
-	    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
-	};
-	_vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build_info, &primitive_count, &sizes);
-
-	create_address_buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, buffer,
-	                      memory);
-
-	VkAccelerationStructureCreateInfoKHR create_info = {
-	    .sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
-	    .type   = type,
-	    .buffer = *buffer,
-	    .size   = sizes.accelerationStructureSize,
-	};
-	_vkCreateAccelerationStructureKHR(device, &create_info, NULL, structure);
-
-	VkBuffer       scratch_buffer;
-	VkDeviceMemory scratch_memory;
-	create_address_buffer(sizes.buildScratchSize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &scratch_buffer, &scratch_memory);
-
-	build_info.dstAccelerationStructure  = *structure;
-	build_info.scratchData.deviceAddress = get_buffer_device_address(scratch_buffer);
-
-	VkAccelerationStructureBuildRangeInfoKHR        range_info = {.primitiveCount = primitive_count};
-	const VkAccelerationStructureBuildRangeInfoKHR *ranges[1]  = {&range_info};
-
-	VkCommandBufferAllocateInfo allocate_info = {
-	    .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-	    .commandPool        = cmd_pool,
-	    .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-	    .commandBufferCount = 1,
-	};
-	VkCommandBuffer build_commands;
-	vkAllocateCommandBuffers(device, &allocate_info, &build_commands);
-
-	VkCommandBufferBeginInfo begin_info = {
-	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-	};
-	vkBeginCommandBuffer(build_commands, &begin_info);
-	_vkCmdBuildAccelerationStructuresKHR(build_commands, 1, &build_info, ranges);
-	vkEndCommandBuffer(build_commands);
-
-	VkSubmitInfo submit_info = {
-	    .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-	    .commandBufferCount = 1,
-	    .pCommandBuffers    = &build_commands,
-	};
-	VkFenceCreateInfo fence_info = {
-	    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-	};
-	VkFence build_fence;
-	vkCreateFence(device, &fence_info, NULL, &build_fence);
-	vkQueueSubmit(queue, 1, &submit_info, build_fence);
-	vkWaitForFences(device, 1, &build_fence, VK_TRUE, 100000000000);
-	vkDestroyFence(device, build_fence, NULL);
-	vkFreeCommandBuffers(device, cmd_pool, 1, &build_commands);
-
-	VkAccelerationStructureDeviceAddressInfoKHR address_info = {
-	    .sType                 = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
-	    .accelerationStructure = *structure,
-	};
-	*handle = _vkGetAccelerationStructureDeviceAddressKHR(device, &address_info);
-
-	vkFreeMemory(device, scratch_memory, NULL);
-	vkDestroyBuffer(device, scratch_buffer, NULL);
+static void ensure_as_scratch(VkDeviceSize need) {
+	if (need <= as_scratch_cap && as_scratch_buf != VK_NULL_HANDLE) {
+		return;
+	}
+	if (as_scratch_buf != VK_NULL_HANDLE) {
+		vkFreeMemory(device, as_scratch_mem, NULL);
+		vkDestroyBuffer(device, as_scratch_buf, NULL);
+		as_scratch_buf = VK_NULL_HANDLE;
+		as_scratch_mem = VK_NULL_HANDLE;
+	}
+	VkDeviceSize alloc_sz = need > (4 * 1024 * 1024) ? need : (4 * 1024 * 1024);
+	create_address_buffer(alloc_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &as_scratch_buf, &as_scratch_mem);
+	as_scratch_cap = alloc_sz;
 }
 
 void gpu_raytrace_acceleration_structure_build(gpu_acceleration_structure_t *accel) {
 	gpu_execute_and_wait();
 
-	bool build_bottom = false;
+	int  prev_vb_count                   = vb_count_last;
+	bool dirty[GPU_RAYTRACE_MAX_OBJECTS] = {0};
 	for (int i = 0; i < GPU_RAYTRACE_MAX_OBJECTS; ++i) {
+		VkBuffer vb_buf     = vb[i] != NULL ? vb[i]->impl.buf : VK_NULL_HANDLE;
+		VkBuffer ib_buf     = (vb[i] != NULL && ib[i] != NULL) ? ib[i]->impl.buf : VK_NULL_HANDLE;
 		uint32_t vb_version = vb[i] != NULL ? vb[i]->version : 0;
-		uint32_t ib_version = vb[i] != NULL ? ib[i]->version : 0;
-		if (vb_last[i] != vb[i] || vb_version_last[i] != vb_version || ib_version_last[i] != ib_version) {
-			build_bottom = true;
+		uint32_t ib_version = (vb[i] != NULL && ib[i] != NULL) ? ib[i]->version : 0;
+		if (vb_buf_last[i] != vb_buf || ib_buf_last[i] != ib_buf || vb_version_last[i] != vb_version || ib_version_last[i] != ib_version) {
+			dirty[i] = true;
 		}
-		vb_last[i]         = vb[i];
+		vb_buf_last[i]     = vb_buf;
+		ib_buf_last[i]     = ib_buf;
 		vb_version_last[i] = vb_version;
 		ib_version_last[i] = ib_version;
 	}
 
-	if (vb_count_last > 0) {
-		if (build_bottom) {
-			_gpu_raytrace_acceleration_structure_destroy_bottom(accel);
+	// Free removed trailing BLAS slots
+	for (int i = vb_count; i < prev_vb_count; ++i) {
+		if (accel->impl.bottom_level_acceleration_structure[i] != VK_NULL_HANDLE) {
+			_vkDestroyAccelerationStructureKHR(device, accel->impl.bottom_level_acceleration_structure[i], NULL);
+			accel->impl.bottom_level_acceleration_structure[i] = VK_NULL_HANDLE;
 		}
-		_gpu_raytrace_acceleration_structure_destroy_top(accel);
+		if (accel->impl.bottom_level_mem[i] != VK_NULL_HANDLE) {
+			vkFreeMemory(device, accel->impl.bottom_level_mem[i], NULL);
+			accel->impl.bottom_level_mem[i] = VK_NULL_HANDLE;
+		}
+		if (accel->impl.bottom_level_buffer[i] != VK_NULL_HANDLE) {
+			vkDestroyBuffer(device, accel->impl.bottom_level_buffer[i], NULL);
+			accel->impl.bottom_level_buffer[i] = VK_NULL_HANDLE;
+		}
+		blas_cap[i] = 0;
 	}
 
 	vb_count_last = vb_count;
 
-	if (vb_count == 0) {
-		return;
-	}
+	// Prepare dirty BLAS geometries & reuse backing buffers (pure PREFER_FAST_TRACE_BIT_KHR for optimal SBVH traversal)
+	VkAccelerationStructureGeometryKHR          blas_geoms[GPU_RAYTRACE_MAX_OBJECTS];
+	VkAccelerationStructureBuildGeometryInfoKHR blas_infos[GPU_RAYTRACE_MAX_OBJECTS];
+	VkAccelerationStructureBuildRangeInfoKHR    blas_ranges[GPU_RAYTRACE_MAX_OBJECTS];
+	VkDeviceSize                                blas_scratch_off[GPU_RAYTRACE_MAX_OBJECTS];
+	int                                         blas_build_count   = 0;
+	VkDeviceSize                                blas_scratch_total = 0;
 
-	// Bottom level
-	if (build_bottom) {
-		for (int i = 0; i < vb_count; ++i) {
-			VkAccelerationStructureGeometryKHR geometry = {
-			    .sType                                       = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
-			    .flags                                       = VK_GEOMETRY_OPAQUE_BIT_KHR,
-			    .geometryType                                = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-			    .geometry.triangles.sType                    = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
-			    .geometry.triangles.vertexFormat             = VK_FORMAT_R16G16B16A16_SNORM,
-			    .geometry.triangles.vertexData.deviceAddress = get_buffer_device_address(vb[i]->impl.buf),
-			    .geometry.triangles.vertexStride             = vb[i]->stride,
-			    .geometry.triangles.maxVertex                = vb[i]->count,
-			    .geometry.triangles.indexType                = VK_INDEX_TYPE_UINT32,
-			    .geometry.triangles.indexData.deviceAddress  = get_buffer_device_address(ib[i]->impl.buf),
-			};
-			build_acceleration_structure(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, &geometry, ib[i]->count / 3,
-			                             &accel->impl.bottom_level_acceleration_structure[i], &accel->impl.bottom_level_acceleration_structure_handle[i],
-			                             &accel->impl.bottom_level_buffer[i], &accel->impl.bottom_level_mem[i]);
+	for (int i = 0; i < vb_count; ++i) {
+		if (i < prev_vb_count && !dirty[i]) {
+			continue;
 		}
-	}
-
-	// Top level
-	create_address_buffer(instances_count * sizeof(VkAccelerationStructureInstanceKHR), VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-	                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &accel->impl.instances_buffer, &accel->impl.instances_mem);
-
-	void *data;
-	vkMapMemory(device, accel->impl.instances_mem, 0, instances_count * sizeof(VkAccelerationStructureInstanceKHR), 0, (void **)&data);
-
-	for (int i = 0; i < instances_count; ++i) {
-		VkTransformMatrixKHR               transform_matrix = {instances[i].m.m[0], instances[i].m.m[4], instances[i].m.m[8],  instances[i].m.m[12],
-		                                                       instances[i].m.m[1], instances[i].m.m[5], instances[i].m.m[9],  instances[i].m.m[13],
-		                                                       instances[i].m.m[2], instances[i].m.m[6], instances[i].m.m[10], instances[i].m.m[14]};
-		VkAccelerationStructureInstanceKHR instance         = {
-		    .transform = transform_matrix,
+		int idx         = blas_build_count++;
+		blas_geoms[idx] = (VkAccelerationStructureGeometryKHR){
+		    .sType                                       = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
+		    .flags                                       = VK_GEOMETRY_OPAQUE_BIT_KHR,
+		    .geometryType                                = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+		    .geometry.triangles.sType                    = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+		    .geometry.triangles.vertexFormat             = VK_FORMAT_R16G16B16A16_SNORM,
+		    .geometry.triangles.vertexData.deviceAddress = get_buffer_device_address(vb[i]->impl.buf),
+		    .geometry.triangles.vertexStride             = vb[i]->stride,
+		    .geometry.triangles.maxVertex                = vb[i]->count,
+		    .geometry.triangles.indexType                = VK_INDEX_TYPE_UINT32,
+		    .geometry.triangles.indexData.deviceAddress  = get_buffer_device_address(ib[i]->impl.buf),
 		};
+		uint32_t prim_count = ib[i]->count / 3;
+		blas_infos[idx]     = (VkAccelerationStructureBuildGeometryInfoKHR){
+		    .sType         = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+		    .type          = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+		    .flags         = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+		    .mode          = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+		    .geometryCount = 1,
+		    .pGeometries   = &blas_geoms[idx],
+		};
+		VkAccelerationStructureBuildSizesInfoKHR sizes = {
+		    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+		};
+		_vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &blas_infos[idx], &prim_count, &sizes);
 
-		instance.instanceCustomIndex = i;
-
-		instance.mask                                   = 0xFF;
-		instance.instanceShaderBindingTableRecordOffset = 0;
-		instance.flags                                  = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-		instance.accelerationStructureReference         = accel->impl.bottom_level_acceleration_structure_handle[instances[i].i];
-		memcpy(data + i * sizeof(VkAccelerationStructureInstanceKHR), &instance, sizeof(VkAccelerationStructureInstanceKHR));
+		if (accel->impl.bottom_level_acceleration_structure[i] != VK_NULL_HANDLE) {
+			_vkDestroyAccelerationStructureKHR(device, accel->impl.bottom_level_acceleration_structure[i], NULL);
+			accel->impl.bottom_level_acceleration_structure[i] = VK_NULL_HANDLE;
+		}
+		if (sizes.accelerationStructureSize > blas_cap[i] || accel->impl.bottom_level_buffer[i] == VK_NULL_HANDLE) {
+			if (accel->impl.bottom_level_mem[i] != VK_NULL_HANDLE) {
+				vkFreeMemory(device, accel->impl.bottom_level_mem[i], NULL);
+				vkDestroyBuffer(device, accel->impl.bottom_level_buffer[i], NULL);
+			}
+			create_address_buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+			                      &accel->impl.bottom_level_buffer[i], &accel->impl.bottom_level_mem[i]);
+			blas_cap[i] = sizes.accelerationStructureSize;
+		}
+		VkAccelerationStructureCreateInfoKHR create_info = {
+		    .sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+		    .type   = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+		    .buffer = accel->impl.bottom_level_buffer[i],
+		    .size   = sizes.accelerationStructureSize,
+		};
+		_vkCreateAccelerationStructureKHR(device, &create_info, NULL, &accel->impl.bottom_level_acceleration_structure[i]);
+		VkAccelerationStructureDeviceAddressInfoKHR addr_info = {
+		    .sType                 = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+		    .accelerationStructure = accel->impl.bottom_level_acceleration_structure[i],
+		};
+		accel->impl.bottom_level_acceleration_structure_handle[i] = _vkGetAccelerationStructureDeviceAddressKHR(device, &addr_info);
+		blas_infos[idx].dstAccelerationStructure                  = accel->impl.bottom_level_acceleration_structure[i];
+		blas_ranges[idx]                                          = (VkAccelerationStructureBuildRangeInfoKHR){.primitiveCount = prim_count};
+		blas_scratch_total                                        = (blas_scratch_total + 255ULL) & ~255ULL;
+		blas_scratch_off[idx]                                     = blas_scratch_total;
+		blas_scratch_total += sizes.buildScratchSize;
 	}
 
-	vkUnmapMemory(device, accel->impl.instances_mem);
+	// Top level: reuse persistent host-visible instances buffer & TLAS backing buffer
+	VkDeviceSize inst_size = (VkDeviceSize)instances_count * sizeof(VkAccelerationStructureInstanceKHR);
+	if (inst_size > instances_cap || accel->impl.instances_buffer == VK_NULL_HANDLE) {
+		if (accel->impl.instances_buffer != VK_NULL_HANDLE) {
+			vkFreeMemory(device, accel->impl.instances_mem, NULL);
+			vkDestroyBuffer(device, accel->impl.instances_buffer, NULL);
+		}
+		VkDeviceSize alloc_sz = inst_size > 4096 ? inst_size : 4096;
+		create_address_buffer(alloc_sz, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+		                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &accel->impl.instances_buffer,
+		                      &accel->impl.instances_mem);
+		instances_cap = alloc_sz;
+	}
 
-	VkAccelerationStructureGeometryKHR geometry = {
+	if (inst_size > 0) {
+		void *data;
+		vkMapMemory(device, accel->impl.instances_mem, 0, inst_size, 0, (void **)&data);
+		for (int i = 0; i < instances_count; ++i) {
+			VkTransformMatrixKHR               transform_matrix = {instances[i].m.m[0], instances[i].m.m[4], instances[i].m.m[8],  instances[i].m.m[12],
+			                                                       instances[i].m.m[1], instances[i].m.m[5], instances[i].m.m[9],  instances[i].m.m[13],
+			                                                       instances[i].m.m[2], instances[i].m.m[6], instances[i].m.m[10], instances[i].m.m[14]};
+			VkAccelerationStructureInstanceKHR instance         = {
+			    .transform                              = transform_matrix,
+			    .instanceCustomIndex                    = i,
+			    .mask                                   = 0xFF,
+			    .instanceShaderBindingTableRecordOffset = 0,
+			    .flags                                  = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR | VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR,
+			    .accelerationStructureReference         = accel->impl.bottom_level_acceleration_structure_handle[instances[i].i],
+			};
+			memcpy((uint8_t *)data + i * sizeof(VkAccelerationStructureInstanceKHR), &instance, sizeof(VkAccelerationStructureInstanceKHR));
+		}
+		vkUnmapMemory(device, accel->impl.instances_mem);
+	}
+
+	VkAccelerationStructureGeometryKHR tlas_geom = {
 	    .sType                                 = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR,
 	    .flags                                 = VK_GEOMETRY_OPAQUE_BIT_KHR,
 	    .geometryType                          = VK_GEOMETRY_TYPE_INSTANCES_KHR,
@@ -3401,8 +3591,106 @@ void gpu_raytrace_acceleration_structure_build(gpu_acceleration_structure_t *acc
 	    .geometry.instances.arrayOfPointers    = VK_FALSE,
 	    .geometry.instances.data.deviceAddress = get_buffer_device_address(accel->impl.instances_buffer),
 	};
-	build_acceleration_structure(VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, &geometry, instances_count, &accel->impl.top_level_acceleration_structure,
-	                             &accel->impl.top_level_acceleration_structure_handle, &accel->impl.top_level_buffer, &accel->impl.top_level_mem);
+	VkAccelerationStructureBuildGeometryInfoKHR tlas_info = {
+	    .sType         = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
+	    .type          = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+	    .flags         = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+	    .mode          = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+	    .geometryCount = 1,
+	    .pGeometries   = &tlas_geom,
+	};
+	uint32_t                                 tlas_prims = (uint32_t)instances_count;
+	VkAccelerationStructureBuildSizesInfoKHR tlas_sizes = {
+	    .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+	};
+	_vkGetAccelerationStructureBuildSizesKHR(device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &tlas_info, &tlas_prims, &tlas_sizes);
+
+	if (accel->impl.top_level_acceleration_structure != VK_NULL_HANDLE) {
+		_vkDestroyAccelerationStructureKHR(device, accel->impl.top_level_acceleration_structure, NULL);
+		accel->impl.top_level_acceleration_structure = VK_NULL_HANDLE;
+	}
+	if (tlas_sizes.accelerationStructureSize > tlas_cap || accel->impl.top_level_buffer == VK_NULL_HANDLE) {
+		if (accel->impl.top_level_buffer != VK_NULL_HANDLE) {
+			vkFreeMemory(device, accel->impl.top_level_mem, NULL);
+			vkDestroyBuffer(device, accel->impl.top_level_buffer, NULL);
+		}
+		create_address_buffer(tlas_sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+		                      &accel->impl.top_level_buffer, &accel->impl.top_level_mem);
+		tlas_cap = tlas_sizes.accelerationStructureSize;
+	}
+	VkAccelerationStructureCreateInfoKHR tlas_create = {
+	    .sType  = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR,
+	    .type   = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+	    .buffer = accel->impl.top_level_buffer,
+	    .size   = tlas_sizes.accelerationStructureSize,
+	};
+	_vkCreateAccelerationStructureKHR(device, &tlas_create, NULL, &accel->impl.top_level_acceleration_structure);
+	VkAccelerationStructureDeviceAddressInfoKHR tlas_addr_info = {
+	    .sType                 = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR,
+	    .accelerationStructure = accel->impl.top_level_acceleration_structure,
+	};
+	accel->impl.top_level_acceleration_structure_handle = _vkGetAccelerationStructureDeviceAddressKHR(device, &tlas_addr_info);
+
+	VkDeviceSize scratch_need = blas_scratch_total > tlas_sizes.buildScratchSize ? blas_scratch_total : tlas_sizes.buildScratchSize;
+	ensure_as_scratch(scratch_need);
+	VkDeviceAddress scratch_base = get_buffer_device_address(as_scratch_buf);
+	for (int idx = 0; idx < blas_build_count; ++idx) {
+		blas_infos[idx].scratchData.deviceAddress = scratch_base + blas_scratch_off[idx];
+	}
+	tlas_info.dstAccelerationStructure  = accel->impl.top_level_acceleration_structure;
+	tlas_info.scratchData.deviceAddress = scratch_base;
+
+	// Batch all dirty BLAS builds/refits + memory barrier + TLAS build into ONE command buffer & ONE fence wait
+	if (as_cmd_buf == VK_NULL_HANDLE) {
+		VkCommandBufferAllocateInfo allocate_info = {
+		    .sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		    .commandPool        = cmd_pool,
+		    .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		    .commandBufferCount = 1,
+		};
+		vkAllocateCommandBuffers(device, &allocate_info, &as_cmd_buf);
+	}
+	if (as_fence == VK_NULL_HANDLE) {
+		VkFenceCreateInfo fence_info = {
+		    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+		};
+		vkCreateFence(device, &fence_info, NULL, &as_fence);
+	}
+
+	VkCommandBufferBeginInfo begin_info = {
+	    .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+	    .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+	};
+	vkBeginCommandBuffer(as_cmd_buf, &begin_info);
+	if (blas_build_count > 0) {
+		const VkAccelerationStructureBuildRangeInfoKHR *range_ptrs[GPU_RAYTRACE_MAX_OBJECTS];
+		for (int idx = 0; idx < blas_build_count; ++idx) {
+			range_ptrs[idx] = &blas_ranges[idx];
+		}
+		_vkCmdBuildAccelerationStructuresKHR(as_cmd_buf, (uint32_t)blas_build_count, blas_infos, range_ptrs);
+
+		VkMemoryBarrier barrier = {
+		    .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+		    .srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+		    .dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+		};
+		vkCmdPipelineBarrier(as_cmd_buf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1,
+		                     &barrier, 0, NULL, 0, NULL);
+	}
+	VkAccelerationStructureBuildRangeInfoKHR        tlas_range  = {.primitiveCount = tlas_prims};
+	const VkAccelerationStructureBuildRangeInfoKHR *tlas_ranges = &tlas_range;
+	_vkCmdBuildAccelerationStructuresKHR(as_cmd_buf, 1, &tlas_info, &tlas_ranges);
+	vkEndCommandBuffer(as_cmd_buf);
+
+	VkSubmitInfo submit_info = {
+	    .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+	    .commandBufferCount = 1,
+	    .pCommandBuffers    = &as_cmd_buf,
+	};
+	vkQueueSubmit(queue, 1, &submit_info, as_fence);
+	vkWaitForFences(device, 1, &as_fence, VK_TRUE, 100000000000);
+	vkResetFences(device, 1, &as_fence);
+	vkResetCommandBuffer(as_cmd_buf, 0);
 
 	create_instance_data();
 }

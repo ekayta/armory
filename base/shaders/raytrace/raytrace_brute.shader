@@ -1,19 +1,10 @@
 
 #ifdef _FULL
-#define _EMISSION
-#define _SUBSURFACE
-#define _TRANSLUCENCY
 #define _ROULETTE
-#define _GRAINS
-#define _VOLUMES
-#define _FOG
-#define _DOF
-#endif
-#define _ENV_SAMPLING
-// #define _FAST
-#ifndef _FULL
+#else
 #define _INDIRECT_SKIP_NORMAL
 #endif
+#define _ENV_SAMPLING
 
 cbuffer constant_buffer {
 	float4   eye; // xyz, frame
@@ -21,7 +12,8 @@ cbuffer constant_buffer {
 	float4   params0; // envstr, envangle, uvscale, env sampling enabled in bit 0 | grain geometries as a bit per geometry above
 	float4   params1; // volume geometries as a bit per geometry, volume count, their geometry indices 5 bits each | matid flag in bit 20, dof
 	float4   params2; // fog: linear rgb, density (0 = disabled)
-	float4   params3; // focus distance (0 = no focus)
+	float4   params3; // focus distance (0 = no focus), matid_mask, medium_mask, trans_mask
+	float4   params4; // hair_mask, 0, 0, 0
 };
 
 bvh     scene;
@@ -46,30 +38,18 @@ const int SAMPLES = 64;
 #ifdef _LOW_SAMPLES
 const int SAMPLES = 4;
 #else
-#ifdef _FAST
-const int SAMPLES = 16;
-#else
 const int SAMPLES = 32;
 #endif
 #endif
-#endif
 
-#ifdef _SUBSURFACE
+#ifdef _FULL
 const int DEPTH = 32;
-#else
-#ifdef _TRANSLUCENCY
-const int DEPTH = 16;
-#else
-#ifdef _FAST
-const int DEPTH = 2; // Opaque hits
 #else
 const int DEPTH = 3; // Opaque hits
 #endif
-#endif
-#endif
 
 // Sample dimensions: aa.xy, [lens.xy], then per bounce: [roulette], select, [select2], dir.xy, [medium.xyz], light.xy
-#ifdef _DOF
+#ifdef _FULL
 const int DIM_LENS   = 2;
 const int DIM_BOUNCE = 4;
 #else
@@ -271,6 +251,25 @@ tangent_basis create_uv_basis_edges(float3 e1, float3 e2, float2 uv0, float2 uv1
 	return create_basis(n);
 }
 
+#ifdef _GRAINS
+// Transforms an object-space normal (covector) to world space using the cofactor (adjugate-transpose)
+// of a 3x3 matrix so non-uniformly scaled objects keep exact normals and geometric face orientations.
+float3 transform_normal(float3x3 m, float3 n) {
+	float3 c0  = m * float3(1.0, 0.0, 0.0);
+	float3 c1  = m * float3(0.0, 1.0, 0.0);
+	float3 c2  = m * float3(0.0, 0.0, 1.0);
+	float3 r0  = cross(c1, c2);
+	float3 r1  = cross(c2, c0);
+	float3 r2  = cross(c0, c1);
+	float  det = dot(c0, r0);
+	float3 out = r0 * n.x + r1 * n.y + r2 * n.z;
+	if (det < 0.0) {
+		out = -out;
+	}
+	return normalize(out);
+}
+#endif
+
 float3 cos_weighted_direction(float3 tangent, float3 binormal, float3 n, float u1, float u2) {
 	float r   = sqrt(u1);
 	float phi = PI2 * u2;
@@ -295,7 +294,7 @@ float3 sample_ggx_vndf(float3 ve, float alpha, float u1, float u2) {
 	return normalize(float3(alpha * nh.x, alpha * nh.y, max(0.000001, nh.z)));
 }
 
-#ifdef _SUBSURFACE
+#ifdef _FULL
 float fresnel_dielectric(float cos_i, float eta) {
 	float sin2_t = eta * eta * (1.0 - cos_i * cos_i);
 	if (sin2_t >= 1.0) {
@@ -307,6 +306,16 @@ float fresnel_dielectric(float cos_i, float eta) {
 	return 0.5 * (rs * rs + rp * rp);
 }
 
+float3 uniform_sphere(float u1, float u2) {
+	float z   = 1.0 - 2.0 * u1;
+	float r   = sqrt(max(0.0, 1.0 - z * z));
+	float phi = PI2 * u2;
+	return float3(r * cos(phi), r * sin(phi), z);
+}
+#endif
+
+#ifdef _SUBSURFACE
+
 float3 refract_dir(float3 i, float3 n, float eta) {
 	float c = -dot(i, n);
 	float k = 1.0 - eta * eta * (1.0 - c * c);
@@ -314,13 +323,6 @@ float3 refract_dir(float3 i, float3 n, float eta) {
 		return float3(0.0, 0.0, 0.0);
 	}
 	return i * eta + n * (eta * c - sqrt(k));
-}
-
-float3 uniform_sphere(float u1, float u2) {
-	float z   = 1.0 - 2.0 * u1;
-	float r   = sqrt(max(0.0, 1.0 - z * z));
-	float phi = PI2 * u2;
-	return float3(r * cos(phi), r * sin(phi), z);
 }
 #endif
 
@@ -431,7 +433,11 @@ ray make_ray(float3 origin, float3 direction, float tmin) {
 #ifdef _ROULETTE
 // Scale for the throughput of a path that goes on, 0 when it ends
 float roulette(float3 throughput, float u) {
-	float p = clamp(max(max(throughput.r, throughput.g), throughput.b), rr_min, rr_max);
+	float m = max(max(throughput.r, throughput.g), throughput.b);
+	if (m <= 0.0001) {
+		return 0.0;
+	}
+	float p = clamp(m, rr_min, rr_max);
 	if (u > p) {
 		return 0.0;
 	}
@@ -533,6 +539,46 @@ float hash_unorm(uint h) {
 	return float(h >> uint(8)) * 0.000000059604644775390625;
 }
 
+// Warp-coherent (8x4 thread tile) uniform random in [0, 1) for unbiased Russian Roulette.
+// Sharing the RR threshold across a 32-lane warp preserves E[1[u < p]/p] = 1 identically per pixel
+// while letting all lanes in a warp terminate deep bounces together instead of stalling on 1-2 tail lanes.
+float warp_rr_u(uint2 px, int sample_index, int dim, int frame) {
+	uint h = hash_u32((px.x >> uint(3)) ^ hash_u32((px.y >> uint(2)) ^ hash_u32(uint(sample_index) ^ hash_u32(uint(dim) ^ hash_u32(uint(frame) * uint(747796405))))));
+	return hash_unorm(h);
+}
+
+float shadow_rr_scale(float3 contrib, int scatters, float u) {
+	float c_max = max(max(contrib.r, contrib.g), contrib.b);
+	if (c_max <= 0.0) {
+		return 0.0;
+	}
+#ifdef _FULL
+	float thr = 0.04;
+	if (scatters == 1) {
+		thr = 0.25;
+	}
+	else if (scatters >= 2) {
+		thr = 0.50;
+	}
+#else
+	if (scatters == 0) {
+		return 1.0;
+	}
+	float thr = 0.04;
+	if (scatters >= 2) {
+		thr = 0.12;
+	}
+#endif
+	if (c_max >= thr) {
+		return 1.0;
+	}
+	float p = clamp(c_max / thr, 0.05, 1.0);
+	if (u > p) {
+		return 0.0;
+	}
+	return 1.0 / p;
+}
+
 env_sample sample_env_rng(uint2 pixel_coord, int sample_index, int dim, sampler_cache cache, int frame, float env_angle) {
 	uint  h  = pixel_hash(pixel_coord, sample_index, dim);
 	float j1 = float((h >> uint(8)) & uint(4095)) * 0.000244140625;
@@ -590,6 +636,208 @@ bool occluded(float3 origin, float3 dir) {
 	ray_query_trace_any(q, scene, shadow_ray);
 	return ray_query_hit(q);
 }
+#endif
+
+bool geom_in_mask(uint g, uint mask) {
+	if (g >= uint(22)) {
+		return ((mask >> uint(22)) & uint(1)) != uint(0);
+	}
+	return ((mask >> g) & uint(1)) != uint(0);
+}
+
+#ifdef _HAIR
+// Compact Chiang/Marschner Hair BSDF (R + TT + TRT) for the full path tracer
+float hair_Mp(float cos_ti, float cos_to, float sin_ti, float sin_to, float iv, float mn) {
+	float a = cos_ti * cos_to * iv;
+	return exp(a - sin_ti * sin_to * iv - iv) * rsqrt(1.0 + PI2 * a * a / (a + 0.5)) * mn;
+}
+
+float hair_sample_sin_ti(float cos_to, float sin_to, float v, float e2, float u1, float u2) {
+	float ct = 1.0 + v * log(lerp(e2, 1.0, max(u1, 0.00001)));
+	return clamp(-ct * sin_to + sqrt(max(0.0, 1.0 - ct * ct)) * cos(PI2 * u2) * cos_to, -0.9999, 0.9999);
+}
+
+float hair_tlog(float x, float inv_s, float norm) {
+	float e = exp(-abs(x) * inv_s);
+	return e * norm / ((1.0 + e) * (1.0 + e));
+}
+
+float hair_sample_tlog(float u, float s, float k) {
+	float a = k / (1.0 + k);
+	float c = clamp(lerp(a, 1.0 - a, u), 0.00001, 0.99999);
+	return clamp(-s * log(1.0 / c - 1.0), -PI, PI);
+}
+
+// Evaluates 3-lobe Marschner hair BSDF from longitudinal (st, ct) and azimuthal |phi| (xyz = f_cos, w = mixture pdf)
+float4 hair_eval_ang(float3 a_r, float3 a_tt, float3 a_trt, float3 w_p, float3 iv, float3 mn, float2 its, float2 tn, float4 cs0, float2 cs2, float st, float ct, float pa) {
+	float lr  = hair_Mp(ct, cs0.x, st, cs0.y, iv.x, mn.x) * (0.25 * cos(pa * 0.5));
+	float ltt = hair_Mp(ct, cs0.z, st, cs0.w, iv.y, mn.y) * hair_tlog(PI - pa, its.x, tn.x);
+	float ltr = hair_Mp(ct, cs2.x, st, cs2.y, iv.z, mn.z) * hair_tlog(pa, its.y, tn.y);
+	return float4(a_r * lr + a_tt * ltt + a_trt * ltr, w_p.x * lr + w_p.y * ltt + w_p.z * ltr);
+}
+#endif
+
+#ifdef _SUBSURFACE
+float3 sample_geom_tex1_rgb(uint g, float2 ftc, uint2 size1) {
+	if (size1.x <= uint(1) || size1.y <= uint(1)) {
+		return geometry_texture1(g, uint2(uint(0), uint(0))).rgb;
+	}
+	float2 fp  = frac(ftc) * float2(size1) - float2(0.5, 0.5);
+	int2   i0  = int2(floor(fp));
+	float2 ff  = frac(fp);
+	uint2  mx  = size1 - uint2(uint(1), uint(1));
+	uint2  c00 = uint2(uint(clamp(i0.x, 0, int(mx.x))), uint(clamp(i0.y, 0, int(mx.y))));
+	uint2  c10 = uint2(uint(clamp(i0.x + 1, 0, int(mx.x))), c00.y);
+	uint2  c01 = uint2(c00.x, uint(clamp(i0.y + 1, 0, int(mx.y))));
+	uint2  c11 = uint2(c10.x, c01.y);
+	float3 n00 = geometry_texture1(g, c00).rgb;
+	float3 n10 = geometry_texture1(g, c10).rgb;
+	float3 n01 = geometry_texture1(g, c01).rgb;
+	float3 n11 = geometry_texture1(g, c11).rgb;
+	return lerp(lerp(n00, n10, ff.x), lerp(n01, n11, ff.x), ff.y);
+}
+
+// Continuous surface foam factor for dielectric/ocean media: engages only when IOR drops toward 1.0
+// (low metallic) and clarity drops (low occlusion), keeping standard glass/water/wax dielectrics untouched.
+float medium_foam_alpha(float4 t2) {
+	float m_fac = smoothstep(0.28, 0.02, t2.b);
+	float c_fac = smoothstep(0.72, 0.06, t2.r);
+	return m_fac * c_fac;
+}
+
+float caustic_hash21(float2 p) {
+	float3 p3 = frac(float3(p.x, p.y, p.x) * 0.1031);
+	p3        = p3 + dot(p3, float3(p3.y, p3.z, p3.x) + 33.33);
+	return frac((p3.x + p3.y) * p3.z);
+}
+
+float2 caustic_hash22(float2 p) {
+	return float2(caustic_hash21(p), caustic_hash21(p + float2(127.1, 311.7)));
+}
+
+// Voronoi edge distance (f2 - f1) modeling optical caustic cusp ridges & triple-junction hotspots
+float caustic_voronoi_edge(float2 p) {
+	float2 n   = floor(p);
+	float2 f   = frac(p);
+	float  md1 = 8.0;
+	float  md2 = 8.0;
+	for (int j = -1; j <= 1; j += 1) {
+		for (int i = -1; i <= 1; i += 1) {
+			float2 g = float2(float(i), float(j));
+			float2 o = caustic_hash22(n + g) * 0.82 + float2(0.09, 0.09);
+			float2 r = g + o - f;
+			float  d = dot(r, r);
+			if (d < md1) {
+				md2 = md1;
+				md1 = d;
+			}
+			else if (d < md2) {
+				md2 = d;
+			}
+		}
+	}
+	return sqrt(md2) - sqrt(md1);
+}
+
+#ifdef _ENV_SAMPLING
+// Evaluates refractive direct sunlight transmission + wave-focused caustics through a medium surface
+// (e.g. shallow tropical ocean over sand) while dense shoreline foam casts realistic soft shadows.
+float3 medium_light_transmission(float3 origin, float3 wl, float3 log2_med_col, float med_sigma, float uv_scale, bool in_med, uint medium_mask, bool do_caustics) {
+	ray sr;
+	sr.origin    = origin;
+	sr.direction = wl;
+	sr.min       = 0.0001;
+	sr.max       = 100.0;
+	ray_query sq;
+	ray_query_trace(sq, scene, sr);
+	if (!ray_query_hit(sq)) {
+		return float3(1.0, 1.0, 1.0);
+	}
+	uint wg = ray_query_geometry(sq);
+	if (!geom_in_mask(wg, medium_mask)) {
+		return float3(0.0, 0.0, 0.0);
+	}
+	float  t_w    = ray_query_distance(sq);
+	float2 wbary  = ray_query_barycentrics(sq);
+	uint4  wa0    = ray_query_vertex(sq, 0);
+	uint4  wa1    = ray_query_vertex(sq, 1);
+	uint4  wa2    = ray_query_vertex(sq, 2);
+	float2 wuv0   = s16_to_f32(wa0.w);
+	float2 wuv1   = s16_to_f32(wa1.w);
+	float2 wuv2   = s16_to_f32(wa2.w);
+	float2 wftc   = frac(hit_attribute2d(wuv0, wuv1, wuv2, wbary) * uv_scale);
+	uint2  wsize1 = geometry_texture1_size(wg);
+	float4 wtex1  = geometry_texture1(wg, uint2(wftc * float2(wsize1)));
+	int    wmatid = int(wtex1.a * 255.0 + 0.5) % 3;
+	if (wmatid != 2) {
+		return float3(0.0, 0.0, 0.0);
+	}
+	float3 whit = origin + wl * t_w;
+	if (occluded(whit + wl * 0.002, wl)) {
+		return float3(0.0, 0.0, 0.0);
+	}
+	uint2  wsize2 = geometry_texture2_size(wg);
+	float4 wtex2  = geometry_texture2(wg, uint2(wftc * float2(wsize2)));
+	float  wfoam  = medium_foam_alpha(wtex2);
+	// Seafoam is dense yet translucent bubbly froth: casts a soft warm shadow on shallow sand & inside bubble holes
+	// without turning tiny popped bubble craters dark teal.
+	float  foam_pass = lerp(1.0, 0.24, wfoam);
+
+	float  wior    = 1.0 + wtex2.b;
+	float  cos_w   = max(abs(wl.z), 0.15);
+	float  fres_tr = 1.0;
+	if (wior > 1.005) {
+		fres_tr = 1.0 - fresnel_dielectric(cos_w, 1.0 / wior);
+	}
+	if (!in_med) {
+		float tr = fres_tr * lerp(1.0, 0.12, wfoam);
+		return float3(tr, tr, tr);
+	}
+	float3 beer   = exp2(log2_med_col * (t_w * 0.85));
+	float  vol_tr = exp(-med_sigma * t_w * 0.20);
+
+	float3 caustic_rgb = float3(1.0, 1.0, 1.0);
+	if (do_caustics && wsize1.x > uint(1) && wsize1.y > uint(1) && wior > 1.05 && t_w > 0.020 && wtex2.g < 0.32) {
+		// Reuse already-fetched wtex1 water normal to drive optical refraction deflection & caustic grouping
+		float3 wtn    = normalize(wtex1.rgb * 2.0 - 1.0);
+		float2 wslope = float2(wtn.x, wtn.y) / max(wtn.z, 0.25);
+		float  refr   = (1.0 - 1.0 / wior) * (1.45 + min(t_w, 1.35) * 3.2);
+		float2 warp   = float2(sin(whit.y * 2.4 + whit.x * 1.1 + wslope.x * 3.2), cos(whit.x * 2.2 - whit.y * 1.3 - wslope.y * 3.2)) * 0.28 +
+		                float2(cos(whit.x * 4.5 + whit.y * 2.8 + wslope.y * 2.5), sin(whit.y * 4.2 - whit.x * 3.1 + wslope.x * 2.5)) * 0.14;
+
+		// Primary sweeping sunlit caustic web + secondary rotated capillary caustic filigree
+		float2 p1   = whit.xy * 2.15 + wslope * refr + warp;
+		float2 p2   = float2(whit.x * 0.79 - whit.y * 0.61, whit.x * 0.61 + whit.y * 0.79) * 3.55 - wslope * (refr * 0.90) + float2(11.3, 7.7) - warp * 0.85;
+		float  rib1 = 0.0;
+		float  rib2 = 0.0;
+		for (int ci = 0; ci < 2; ci += 1) {
+			float2 cp = p1;
+			if (ci == 1) {
+				cp = p2;
+			}
+			float ce = caustic_voronoi_edge(cp);
+			if (ci == 0) {
+				rib1 = exp(-ce * 13.5);
+			}
+			else {
+				rib2 = exp(-ce * 16.0);
+			}
+		}
+		float  web  = rib1 * 0.68 + rib2 * 0.36 + rib1 * rib2 * 1.95;
+
+		float grp      = 0.55 + 0.75 * smoothstep(0.02, 0.24, length(wslope));
+		float c_raw    = clamp(0.36 + web * 3.35 * grp, 0.34, 6.8);
+		float smooth_w = (1.0 - smoothstep(0.06, 0.32, wtex2.g)) * smoothstep(0.020, 0.14, t_w);
+		float c_val    = lerp(1.0, c_raw, smooth_w);
+
+		// Bright caustic intersections gleam crisp sunlit white-cyan over rich tropical turquoise-blue water
+		float peak  = smoothstep(1.30, 3.4, c_val);
+		caustic_rgb = float3(c_val * (1.0 + peak * 0.42), c_val * (1.0 + peak * 0.24), c_val * (1.0 + peak * 0.16));
+		beer        = lerp(beer, max(beer, float3(0.62, 0.95, 0.99)), peak * 0.72);
+	}
+	return beer * caustic_rgb * (vol_tr * fres_tr * foam_pass);
+}
+#endif
 #endif
 
 #ifdef _GRAINS
@@ -767,7 +1015,7 @@ bool leaving_mesh(uint4 a0, uint4 a1, uint4 a2, float2 barycentrics, float3x3 ob
 	if (dot(ng, n) < 0.0) {
 		ng = -ng;
 	}
-	return dot(obj_to_world * ng, dir) > 0.0;
+	return dot(transform_normal(obj_to_world, ng), dir) > 0.0;
 }
 
 // Nearest texel the material was drawn to: slivers of the projected uvs can miss every texel center
@@ -821,12 +1069,12 @@ float3 grain_color(float3 base, uint id) {
 
 #ifdef _VOLUMES
 const int   VOLUME_MAX          = 4;
-const int   VOLUME_STEPS        = 128;  // Most samples per segment
-const int   VOLUME_ITERS        = 192;  // Samples and skips of empty blocks per segment
+const int   VOLUME_STEPS        = 320;  // Most samples per segment
+const int   VOLUME_ITERS        = 512;  // Samples and skips of empty blocks per segment
 const float VOLUME_BLOCK        = 4.0;  // Cells per side of the blocks marked empty in blue, MESH_VOLUME_BLOCK
 const float VOLUME_DENSITY      = 3.0;  // Optical depth scale of the gas at full density
 const float FIRE_EMISSION_SCALE = 1000.0;
-const float FIRE_LEVEL          = 0.04; // Flame where it starts to glow, full heat 16 times that
+const float FIRE_LEVEL          = 0.025; // Flame threshold where incandescence starts
 const float VOLUME_PHASE        = 0.0795775; // Isotropic scattering, 1 / (4 pi)
 
 bool volume_geometry(uint g) {
@@ -838,7 +1086,7 @@ bool volume_geometry(uint g) {
 
 // Geometry of a volume, its texture 1 holds the record of the volume, a texel per row:
 // grid corner xyz, cell size | cells xyz | transmittance per unit of distance rgb, scattering | box around the gas min xyz,
-// flame glow per unit of distance | box max xyz
+// flame glow per unit of distance | box max xyz, sim time
 uint vol_geometry(int v) {
 	return (uint(constant_buffer.params1.z) >> uint(v * 5)) & uint(31);
 }
@@ -847,14 +1095,186 @@ float4 vol_record(uint g, int row) {
 	return geometry_texture1(g, uint2(uint(row), uint(0)));
 }
 
+float get_comp4(float4 v, int idx) {
+	if (idx == 0) {
+		return v.x;
+	}
+	if (idx == 1) {
+		return v.y;
+	}
+	if (idx == 2) {
+		return v.z;
+	}
+	return v.w;
+}
+
+float4 set_comp4(float4 v, int idx, float val) {
+	if (idx == 0) {
+		v.x = val;
+	}
+	else if (idx == 1) {
+		v.y = val;
+	}
+	else if (idx == 2) {
+		v.z = val;
+	}
+	else {
+		v.w = val;
+	}
+	return v;
+}
+
+// Physically-based CIE 1931 -> Linear Rec.709 blackbody spectrum for wood/hydrocarbon flames (900K - 2600K)
 float3 fire_color(float heat) {
-	float k = 1300.0 + 1000.0 * saturate(heat);
-	return float3(0.5961, 1.0, 2.3149) * exp(float3(11.3739, 11.3739, 11.3739) - float3(23586.9, 26160.0, 30941.9) / k);
+	float h   = saturate(heat);
+	float T   = 900.0 + 1700.0 * h;
+	float u   = max(0.0, (T - 850.0) / 3650.0);
+	float g   = clamp(0.90 * pow(u, 1.08) - 0.17 * u * u, 0.0, 1.0);
+	float bu  = max(0.0, (T - 1850.0) / 2650.0);
+	float b   = clamp(0.505 * pow(bu, 1.55), 0.0, 1.0);
+	float tr  = T / 1950.0;
+	float lum = (tr * tr) * (tr * tr) * h;
+	return float3(1.0, g, b) * lum;
 }
 
 float4 volume_cell(uint g, int i, int j, int k, int nx, int ny, int tiles) {
 	uint2 t = uint2(uint((k % tiles) * nx + i), uint((k / tiles) * ny + j));
 	return geometry_texture0(g, t);
+}
+
+float2 volume_trilinear(uint g, float3 q, int nx, int ny, int nz, int tiles) {
+	float fnx = float(nx);
+	float fny = float(ny);
+	float fnz = float(nz);
+	if (q.x <= 0.0 || q.y <= 0.0 || q.z < 0.0 || q.x >= fnx || q.y >= fny || q.z >= fnz) {
+		return float2(0.0, 0.0);
+	}
+	float3 p    = clamp(q - float3(0.5, 0.5, 0.5), float3(0.0, 0.0, 0.0), float3(fnx - 1.001, fny - 1.001, fnz - 1.001));
+	int    i0   = int(p.x);
+	int    j0   = int(p.y);
+	int    k0   = int(p.z);
+	int    i1   = min(i0 + 1, nx - 1);
+	int    j1   = min(j0 + 1, ny - 1);
+	int    k1   = min(k0 + 1, nz - 1);
+	float3 f    = p - float3(float(i0), float(j0), float(k0));
+	float2 c000 = volume_cell(g, i0, j0, k0, nx, ny, tiles).rg;
+	float2 c100 = volume_cell(g, i1, j0, k0, nx, ny, tiles).rg;
+	float2 c010 = volume_cell(g, i0, j1, k0, nx, ny, tiles).rg;
+	float2 c110 = volume_cell(g, i1, j1, k0, nx, ny, tiles).rg;
+	float2 c001 = volume_cell(g, i0, j0, k1, nx, ny, tiles).rg;
+	float2 c101 = volume_cell(g, i1, j0, k1, nx, ny, tiles).rg;
+	float2 c011 = volume_cell(g, i0, j1, k1, nx, ny, tiles).rg;
+	float2 c111 = volume_cell(g, i1, j1, k1, nx, ny, tiles).rg;
+	float2 c00  = lerp(c000, c100, f.x);
+	float2 c10  = lerp(c010, c110, f.x);
+	float2 c01  = lerp(c001, c101, f.x);
+	float2 c11  = lerp(c011, c111, f.x);
+	float2 val  = lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z);
+	// Soft fade over outermost cells at open domain walls (keep z=0 floor intact)
+	float ef = smoothstep(0.0, 1.5, q.x) * smoothstep(0.0, 1.5, fnx - q.x) * smoothstep(0.0, 1.5, q.y) * smoothstep(0.0, 1.5, fny - q.y) *
+	           smoothstep(0.0, 1.5, fnz - q.z);
+	return val * ef;
+}
+
+float vol_hash3(int3 p) {
+	uint h = hash_u32(uint(p.x * 374761393 + p.y * 668265263 + p.z * 1274126177));
+	return hash_unorm(h);
+}
+
+float vol_noise3(float3 p) {
+	float3 fl   = floor(p);
+	int3   i    = int3(int(fl.x), int(fl.y), int(fl.z));
+	float3 f    = p - fl;
+	float3 u    = f * f * (float3(3.0, 3.0, 3.0) - f * 2.0);
+	float  c000 = vol_hash3(i + int3(0, 0, 0));
+	float  c100 = vol_hash3(i + int3(1, 0, 0));
+	float  c010 = vol_hash3(i + int3(0, 1, 0));
+	float  c110 = vol_hash3(i + int3(1, 1, 0));
+	float  c001 = vol_hash3(i + int3(0, 0, 1));
+	float  c101 = vol_hash3(i + int3(1, 0, 1));
+	float  c011 = vol_hash3(i + int3(0, 1, 1));
+	float  c111 = vol_hash3(i + int3(1, 1, 1));
+	float  c00  = lerp(c000, c100, u.x);
+	float  c10  = lerp(c010, c110, u.x);
+	float  c01  = lerp(c001, c101, u.x);
+	float  c11  = lerp(c011, c111, u.x);
+	return lerp(lerp(c00, c10, u.y), lerp(c01, c11, u.y), u.z);
+}
+
+// Smooth trilinear smoke density with sub-voxel billowing turbulence on fine rays
+float volume_sample_smoke(uint g, float3 q, int nx, int ny, int nz, int tiles, float sim_time, bool fine) {
+	float dens = volume_trilinear(g, q, nx, ny, nz, tiles).y;
+	if (!fine || dens <= 0.001) {
+		return dens;
+	}
+	float3 np   = float3(q.x * 0.28, q.y * 0.28, q.z * 0.28 - sim_time * 0.35);
+	float  wx   = vol_noise3(np + float3(3.1, 7.4, 1.9)) - 0.5;
+	float  wy   = vol_noise3(np + float3(11.7, 2.3, 9.2)) - 0.5;
+	float  wz   = vol_noise3(np + float3(5.8, 13.1, 4.6)) - 0.5;
+	float3 np2  = np * 2.15 + float3(17.2, 5.1, 3.8);
+	wx          = wx + (vol_noise3(np2) - 0.5) * 0.45;
+	wy          = wy + (vol_noise3(np2 + float3(6.4, 21.9, 12.1)) - 0.5) * 0.45;
+	wz          = wz + (vol_noise3(np2 + float3(13.1, 4.7, 19.5)) - 0.5) * 0.45;
+	float  wamp = 0.85 * smoothstep(0.0, 1.5, q.z);
+	float  wd   = volume_trilinear(g, q + float3(wx * wamp, wy * wamp, wz * wamp), nx, ny, nz, tiles).y;
+	if (wd > 0.001) {
+		float bn = vol_noise3(np * 2.1 + float3(29.3, 11.7, 4.1)) * 0.65 + vol_noise3(np * 4.3 + float3(7.1, 23.9, 15.3)) * 0.35;
+		wd       = wd * lerp(0.75, 1.25, bn);
+	}
+	return wd;
+}
+
+// Smooth trilinear fire + smoke with vertically-stretched turbulent flame filaments on fine rays
+float2 volume_sample_fire(uint g, float3 q, int nx, int ny, int nz, int tiles, float sim_time, bool fine) {
+	float2 raw   = volume_trilinear(g, q, nx, ny, nz, tiles);
+	float  flame = raw.x;
+	float  dens  = raw.y;
+	if (fine && (flame > 0.01 || dens > 0.01)) {
+		float3 np   = float3(q.x * 0.24, q.y * 0.24, q.z * 0.10 - sim_time * 3.6);
+		float  wx   = vol_noise3(np + float3(3.1, 7.4, 1.9)) - 0.5;
+		float  wy   = vol_noise3(np + float3(11.7, 2.3, 9.2)) - 0.5;
+		float  wz   = vol_noise3(np + float3(5.8, 13.1, 4.6)) - 0.5;
+		float3 np2  = float3(q.x * 0.54, q.y * 0.54, q.z * 0.22 - sim_time * 5.8);
+		wx          = wx + (vol_noise3(np2 + float3(17.2, 5.1, 3.8)) - 0.5) * 0.50;
+		wy          = wy + (vol_noise3(np2 + float3(6.4, 21.9, 12.1)) - 0.5) * 0.50;
+		float  wamp = 2.8 * (0.35 + 0.65 * (1.0 - saturate(flame)));
+		float2 fd   = volume_trilinear(g, q + float3(wx * wamp, wy * wamp, wz * wamp * 0.50), nx, ny, nz, tiles);
+		flame       = fd.x;
+		dens        = fd.y;
+		if (flame > FIRE_LEVEL * 0.5) {
+			float n1     = vol_noise3(np2 + float3(19.3, 4.7, 0.0));
+			float n2     = vol_noise3(float3(q.x * 1.15, q.y * 1.15, q.z * 0.38 - sim_time * 8.0) + float3(27.1, 14.2, 8.3));
+			float n3     = vol_noise3(float3(q.x * 2.35, q.y * 2.35, q.z * 0.72 - sim_time * 11.0) + float3(3.7, 31.4, 15.9));
+			float r1     = 1.0 - abs(n1 * 2.0 - 1.0);
+			float r2     = 1.0 - abs(n2 * 2.0 - 1.0);
+			float r3     = 1.0 - abs(n3 * 2.0 - 1.0);
+			float streak = r1 * r1 * 0.32 + r2 * r2 * 0.44 + r3 * r3 * 0.24;
+			float detail = 0.26 + 1.32 * (n1 * 0.24 + streak * 0.76);
+			float edge   = saturate((flame - 0.025) / 0.32);
+			flame        = max(0.0, flame * detail - 0.14 * (1.0 - edge) * (1.0 - n1));
+		}
+		if (dens > 0.01) {
+			float sn1 = vol_noise3(np * 1.7 + float3(41.2, 9.5, 0.0));
+			float sn2 = vol_noise3(np2 * 1.9 + float3(13.8, 29.1, 0.0));
+			float sn  = sn1 * 0.65 + sn2 * 0.35;
+			dens      = max(0.0, dens * (0.45 + 0.90 * sn) - 0.05);
+		}
+	}
+	return float2(flame, dens);
+}
+
+// Distance to exit an empty 4x4x4 block starting from q_b, or -1 if the block is non-empty
+float volume_empty_exit(uint g, float3 q_b, float3 inv_w, float3 toward_block, float inv_block, float cell, int nx, int ny, int nz, int tiles) {
+	int    i = clamp_int(int(floor(q_b.x)), 0, nx - 1);
+	int    j = clamp_int(int(floor(q_b.y)), 0, ny - 1);
+	int    k = clamp_int(int(floor(q_b.z)), 0, nz - 1);
+	float4 c = volume_cell(g, i, j, k, nx, ny, tiles);
+	if (c.b <= 0.5) {
+		return -1.0;
+	}
+	float3 lo = floor(q_b * inv_block) * VOLUME_BLOCK;
+	float3 ex = (lo + toward_block - q_b) * inv_w;
+	return max(min(min(ex.x, ex.y), ex.z), 0.0) + cell * 0.01;
 }
 
 struct volume_path {
@@ -881,103 +1301,267 @@ volume_path volume_march(float3 o, float3 d, float seg, float tau_target, float 
 	if (abs(dd.z) < 0.00000001) {
 		dd.z = 0.00000001;
 	}
-	float3 inv    = float3(1.0, 1.0, 1.0) / dd;
-	float3 toward = step(float3(0.0, 0.0, 0.0), dd); // Far side of a block per axis
-	int    count  = int(constant_buffer.params1.y);
-	int    passed = 0;
-	float  tau    = 0.0;
-	for (int n = 0; n < VOLUME_MAX; n += 1) {
-		// Nearest volume left
-		int   v     = -1;
-		float enter = seg;
-		float leave = 0.0;
-		for (int u = 0; u < VOLUME_MAX; u += 1) {
-			if (u < count && ((passed >> u) & 1) == 0) {
-				uint   gu  = vol_geometry(u);
-				float3 ta  = (vol_record(gu, 3).xyz - o) * inv;
-				float3 tb  = (vol_record(gu, 4).xyz - o) * inv;
-				float3 tmn = min(ta, tb);
-				float3 tmx = max(ta, tb);
-				float  en  = max(max(tmn.x, tmn.y), max(tmn.z, 0.0));
-				float  le  = min(min(tmx.x, tmx.y), min(tmx.z, seg));
-				if (en < le && en < enter) {
-					v     = u;
-					enter = en;
-					leave = le;
-				}
+	float3 inv          = float3(1.0, 1.0, 1.0) / dd;
+	float3 toward       = step(float3(0.0, 0.0, 0.0), dd); // Far side of a block per axis
+	float3 toward_block = toward * VOLUME_BLOCK;
+	float  inv_block    = 1.0 / VOLUME_BLOCK;
+	int    count        = int(constant_buffer.params1.y);
+
+	// Intersect all volumes up front so overlapping volumes can be marched jointly without AABB seams
+	float4 v_en      = float4(1000000.0, 1000000.0, 1000000.0, 1000000.0);
+	float4 v_le      = float4(-1.0, -1.0, -1.0, -1.0);
+	int    hit_count = 0;
+	int    first_v   = -1;
+	float  t_start   = seg;
+	float  t_end     = 0.0;
+	float  min_cell  = 1000000.0;
+	for (int u = 0; u < count; u += 1) {
+		uint   gu  = vol_geometry(u);
+		float3 ta  = (vol_record(gu, 3).xyz - o) * inv;
+		float3 tb  = (vol_record(gu, 4).xyz - o) * inv;
+		float3 tmn = min(ta, tb);
+		float3 tmx = max(ta, tb);
+		float  en  = max(max(tmn.x, tmn.y), max(tmn.z, 0.0));
+		float  le  = min(min(tmx.x, tmx.y), min(tmx.z, seg));
+		if (en < le) {
+			v_en      = set_comp4(v_en, u, en);
+			v_le      = set_comp4(v_le, u, le);
+			hit_count = hit_count + 1;
+			if (first_v < 0) {
+				first_v = u;
 			}
+			t_start  = min(t_start, en);
+			t_end    = max(t_end, le);
+			min_cell = min(min_cell, vol_record(gu, 0).w);
 		}
-		if (v < 0) {
-			return res;
-		}
-		passed           = passed + (1 << v);
-		uint   g         = vol_geometry(v);
+	}
+	if (hit_count == 0) {
+		return res;
+	}
+
+	bool  fine = !shadow && step_cells <= 1.25;
+	float tau  = 0.0;
+
+	// Fast single-volume path
+	if (hit_count == 1) {
+		uint   g         = vol_geometry(first_v);
+		float  enter     = get_comp4(v_en, first_v);
+		float  leave     = get_comp4(v_le, first_v);
 		float4 grid      = vol_record(g, 0);
 		float4 cells     = vol_record(g, 1);
 		float4 smoke     = vol_record(g, 2);
 		float  glow_unit = vol_record(g, 3).w;
+		float  sim_time  = vol_record(g, 4).w;
 		int    nx        = int(cells.x);
 		int    ny        = int(cells.y);
 		int    nz        = int(cells.z);
 		int    tiles     = int(geometry_texture0_size(g).x) / nx;
-		float3 absorb    = log(max(smoke.xyz, float3(0.001, 0.001, 0.001))) * VOLUME_DENSITY; // Per unit of density and distance
+		float3 absorb    = log(max(smoke.xyz, float3(0.001, 0.001, 0.001))) * VOLUME_DENSITY;
 		float  scatter   = smoke.w * VOLUME_DENSITY;
 		if (shadow) {
 			absorb = absorb - scatter;
 		}
-		float3 dq = d / grid.w; // Cells per unit of distance
+		float  inv_cell = 1.0 / grid.w;
+		float3 q0       = (o - grid.xyz) * inv_cell;
+		float3 dq       = d * inv_cell;
+		float3 inv_w    = grid.w * inv;
+		bool   has_glow = !shadow && glow_unit > 0.0;
+		float  fire_ext = 1.6 / max(grid.w * float(min(nx, ny)) * 0.33, 0.05);
+		float  od       = 0.0;
+		float  ab_max   = min(max(max(absorb.x, absorb.y), absorb.z), 0.0 - 0.000001);
+		float  od_limit = log(0.002) / ab_max;
 
-		// Cells apart, fewer for long segments, the jitter evens the steps out over the samples
 		float dt = grid.w * step_cells;
 		if (leave - enter > dt * float(VOLUME_STEPS)) {
 			dt = (leave - enter) / float(VOLUME_STEPS);
 		}
-		float tb = enter; // Start of the interval the next sample stands for
+		float tb = enter;
 		for (int s = 0; s < VOLUME_ITERS && tb < leave; s += 1) {
-			float  t  = tb + jitter * dt;
-			float3 q  = (o - grid.xyz) / grid.w + dq * t;
-			uint   h  = hash_u32(seed ^ uint(s * 7919 + v * 104729));
-			float3 qs = q + float3(float(h & uint(1023)), float((h >> uint(10)) & uint(1023)), float((h >> uint(20)) & uint(1023))) / 1024.0 - 0.5;
-			float3 fl = floor(qs);
-			int    i  = clamp_int(int(fl.x), 0, nx - 1);
-			int    j  = clamp_int(int(fl.y), 0, ny - 1);
-			int    k  = clamp_int(int(fl.z), 0, nz - 1);
-			float4 c  = volume_cell(g, i, j, k, nx, ny, tiles);
-			if (c.b > 0.5) {
-				// Empty block, gas free a cell around it too, on to where the ray leaves it
-				float3 lo = floor(float3(float(i), float(j), float(k)) / VOLUME_BLOCK) * VOLUME_BLOCK;
-				float3 ex = (lo + toward * VOLUME_BLOCK - q) * grid.w * inv;
-				tb        = t + max(min(min(ex.x, ex.y), ex.z), 0.0) + grid.w * 0.01;
+			float3 q_b  = q0 + dq * tb;
+			float  skip = volume_empty_exit(g, q_b, inv_w, toward_block, inv_block, grid.w, nx, ny, nz, tiles);
+			if (skip >= 0.0) {
+				tb = tb + skip;
+				continue;
+			}
+			float  step_h = min(dt, leave - tb);
+			float  t      = tb + jitter * step_h;
+			float3 q      = q0 + dq * t;
+			if (!has_glow) {
+				float dens = volume_sample_smoke(g, q, nx, ny, nz, tiles, sim_time, fine);
+				if (dens > 0.0) {
+					float dh = dens * step_h;
+					if (!shadow) {
+						float sc_d = scatter * dens;
+						if (tau + sc_d * step_h >= tau_target) {
+							float part = clamp((tau_target - tau) / max(sc_d, 0.000001), 0.0, step_h);
+							float od_f = od + dens * part;
+							if (od_f > 0.0) {
+								res.trans = res.trans * exp(absorb * od_f);
+							}
+							res.t     = tb + part;
+							res.state = 1;
+							return res;
+						}
+						tau += sc_d * step_h;
+					}
+					od += dh;
+					if (od >= od_limit) {
+						res.state = 2;
+						return res;
+					}
+				}
 			}
 			else {
-				float3 glow = float3(0.0, 0.0, 0.0);
-				if (c.r > FIRE_LEVEL && !shadow) {
-					float heat = saturate(log(c.r / FIRE_LEVEL) / 2.7725887); // log(16)
-					glow       = fire_color(heat) * (glow_unit * heat);
+				float2 fd    = volume_sample_fire(g, q, nx, ny, nz, tiles, sim_time, fine);
+				float  flame = fd.x;
+				float  dens  = fd.y;
+				float3 glow  = float3(0.0, 0.0, 0.0);
+				float  f_od  = 0.0;
+				if (flame > FIRE_LEVEL) {
+					float heat = saturate(pow((flame - FIRE_LEVEL) / (0.94 - FIRE_LEVEL), 0.78));
+					glow       = fire_color(heat) * glow_unit;
+					f_od       = flame * flame * fire_ext;
 				}
-				// Thin smoke changes little, twice as far
-				float h = dt;
-				if (c.r <= FIRE_LEVEL && c.g < 0.05) {
-					h = dt * 2.0;
+				res.emission += res.trans * glow * step_h;
+				if (dens > 0.0 || f_od > 0.0) {
+					if (dens > 0.0) {
+						float sc_d = scatter * dens;
+						if (tau + sc_d * step_h >= tau_target) {
+							float part = clamp((tau_target - tau) / max(sc_d, 0.000001), 0.0, step_h);
+							res.trans  = res.trans * exp(absorb * (dens * part) - float3(f_od * part, f_od * part, f_od * part));
+							res.t      = tb + part;
+							res.state  = 1;
+							return res;
+						}
+						tau += sc_d * step_h;
+					}
+					float3 ext = absorb * (dens * step_h) - float3(f_od * step_h, f_od * step_h, f_od * step_h);
+					res.trans  = res.trans * exp(ext);
+					if (max(max(res.trans.x, res.trans.y), res.trans.z) < 0.002) {
+						res.state = 2;
+						return res;
+					}
 				}
-				// Glow of the step, dimmed by the gas before it
-				res.emission += res.trans * glow * h;
-				if (!shadow) {
-					tau += scatter * c.g * h;
+			}
+			tb += step_h;
+		}
+		if (!has_glow && od > 0.0) {
+			res.trans = res.trans * exp(absorb * od);
+		}
+		return res;
+	}
+
+	// Simultaneous multi-volume march (order-independent mixture for overlapping smoke/fire volumes)
+	float dt = min_cell * step_cells;
+	if (t_end - t_start > dt * float(VOLUME_STEPS)) {
+		dt = (t_end - t_start) / float(VOLUME_STEPS);
+	}
+	float tb = t_start;
+	for (int s = 0; s < VOLUME_ITERS && tb < t_end; s += 1) {
+		bool  any_cov   = false;
+		bool  all_empty = true;
+		float min_skip  = t_end;
+		for (int u = 0; u < count; u += 1) {
+			float en_u = get_comp4(v_en, u);
+			float le_u = get_comp4(v_le, u);
+			if (en_u >= le_u) {
+				continue;
+			}
+			if (en_u > tb && en_u < min_skip) {
+				min_skip = en_u;
+			}
+			if (tb >= en_u && tb < le_u) {
+				any_cov      = true;
+				uint   gu    = vol_geometry(u);
+				float4 grid  = vol_record(gu, 0);
+				float4 cells = vol_record(gu, 1);
+				int    nx    = int(cells.x);
+				int    ny    = int(cells.y);
+				int    nz    = int(cells.z);
+				int    tiles = int(geometry_texture0_size(gu).x) / nx;
+				float3 q_b   = (o + d * tb - grid.xyz) / grid.w;
+				float  skip  = volume_empty_exit(gu, q_b, grid.w * inv, toward_block, inv_block, grid.w, nx, ny, nz, tiles);
+				if (skip >= 0.0) {
+					min_skip = min(min_skip, min(tb + skip, le_u));
 				}
-				if (tau >= tau_target) {
-					res.t     = t;
-					res.state = 1;
-					return res;
+				else {
+					all_empty = false;
 				}
-				res.trans = res.trans * exp(absorb * (c.g * h));
-				if (max(max(res.trans.x, res.trans.y), res.trans.z) < 0.002) {
-					res.state = 2;
-					return res;
-				}
-				tb += h;
 			}
 		}
+		if (!any_cov || all_empty) {
+			tb = max(min_skip, tb + min_cell * 0.01);
+			continue;
+		}
+		float  step_h     = min(dt, t_end - tb);
+		float  t          = tb + jitter * step_h;
+		float  step_sc    = 0.0;
+		float3 step_ab    = float3(0.0, 0.0, 0.0);
+		float3 step_emit  = float3(0.0, 0.0, 0.0);
+		for (int u = 0; u < count; u += 1) {
+			float en_u = get_comp4(v_en, u);
+			float le_u = get_comp4(v_le, u);
+			if (t < en_u || t > le_u) {
+				continue;
+			}
+			uint   gu        = vol_geometry(u);
+			float4 grid      = vol_record(gu, 0);
+			float4 cells     = vol_record(gu, 1);
+			float4 smoke     = vol_record(gu, 2);
+			float  glow_unit = vol_record(gu, 3).w;
+			float  sim_time  = vol_record(gu, 4).w;
+			int    nx        = int(cells.x);
+			int    ny        = int(cells.y);
+			int    nz        = int(cells.z);
+			int    tiles     = int(geometry_texture0_size(gu).x) / nx;
+			float3 q         = (o + d * t - grid.xyz) / grid.w;
+			float3 absorb    = log(max(smoke.xyz, float3(0.001, 0.001, 0.001))) * VOLUME_DENSITY;
+			float  scatter   = smoke.w * VOLUME_DENSITY;
+			if (shadow) {
+				absorb = absorb - scatter;
+			}
+			bool has_glow = !shadow && glow_unit > 0.0;
+			if (!has_glow) {
+				float dens = volume_sample_smoke(gu, q, nx, ny, nz, tiles, sim_time, fine);
+				if (dens > 0.0) {
+					step_sc = step_sc + scatter * dens;
+					step_ab = step_ab + absorb * dens;
+				}
+			}
+			else {
+				float2 fd    = volume_sample_fire(gu, q, nx, ny, nz, tiles, sim_time, fine);
+				float  flame = fd.x;
+				float  dens  = fd.y;
+				if (flame > FIRE_LEVEL) {
+					float fire_ext = 1.6 / max(grid.w * float(min(nx, ny)) * 0.33, 0.05);
+					float heat     = saturate(pow((flame - FIRE_LEVEL) / (0.94 - FIRE_LEVEL), 0.78));
+					float f_od     = flame * flame * fire_ext;
+					step_emit      = step_emit + fire_color(heat) * glow_unit;
+					step_ab        = step_ab - float3(f_od, f_od, f_od);
+				}
+				if (dens > 0.0) {
+					step_sc = step_sc + scatter * dens;
+					step_ab = step_ab + absorb * dens;
+				}
+			}
+		}
+		res.emission += res.trans * step_emit * step_h;
+		if (step_sc > 0.0 || min(min(step_ab.x, step_ab.y), step_ab.z) < 0.0) {
+			if (!shadow && step_sc > 0.0 && tau + step_sc * step_h >= tau_target) {
+				float part = clamp((tau_target - tau) / max(step_sc, 0.000001), 0.0, step_h);
+				res.trans  = res.trans * exp(step_ab * part);
+				res.t      = tb + part;
+				res.state  = 1;
+				return res;
+			}
+			tau += step_sc * step_h;
+			res.trans = res.trans * exp(step_ab * step_h);
+			if (max(max(res.trans.x, res.trans.y), res.trans.z) < 0.002) {
+				res.state = 2;
+				return res;
+			}
+		}
+		tb += step_h;
 	}
 	return res;
 }
@@ -1114,7 +1698,7 @@ float3 gas_transmittance(float3 origin, float3 dir, uint2 px, int sample_index, 
 	if (has_volumes) {
 		uint        seed   = pixel_hash(px, sample_index, seed_dim);
 		float       jitter = hash_unorm(hash_u32(seed ^ uint(1640531527)));
-		volume_path vp     = volume_march(origin, dir, 100.0, 1000000.0, jitter, 4.0, seed, true);
+		volume_path vp     = volume_march(origin, dir, 100.0, 1000000.0, jitter, 2.0, seed, true);
 		tr                 = vp.trans;
 	}
 #endif
@@ -1127,225 +1711,365 @@ float3 gas_transmittance(float3 origin, float3 dir, uint2 px, int sample_index, 
 }
 #endif
 
-struct surface_frame {
-	float3 hit;
+
+#ifdef _FULL
+uint pack_oct(float3 v) {
+	float  inv = 1.0 / max(abs(v.x) + abs(v.y) + abs(v.z), 0.00001);
+	float2 p   = v.xy * inv;
+	if (v.z < 0.0) {
+		float sx = 1.0;
+		if (p.x < 0.0) {
+			sx = -1.0;
+		}
+		float sy = 1.0;
+		if (p.y < 0.0) {
+			sy = -1.0;
+		}
+		p = float2((1.0 - abs(p.y)) * sx, (1.0 - abs(p.x)) * sy);
+	}
+	uint ux = uint(clamp(p.x * 0.5 + 0.5, 0.0, 1.0) * 65535.0 + 0.5);
+	uint uy = uint(clamp(p.y * 0.5 + 0.5, 0.0, 1.0) * 65535.0 + 0.5);
+	return ux | (uy << uint(16));
+}
+
+float3 unpack_oct(uint u) {
+	float2 p = float2(float(u & uint(65535)), float(u >> uint(16))) * (2.0 / 65535.0) - float2(1.0, 1.0);
+	float3 v = float3(p.x, p.y, 1.0 - abs(p.x) - abs(p.y));
+	if (v.z < 0.0) {
+		float sx = 1.0;
+		if (v.x < 0.0) {
+			sx = -1.0;
+		}
+		float sy = 1.0;
+		if (v.y < 0.0) {
+			sy = -1.0;
+		}
+		v.x = (1.0 - abs(p.y)) * sx;
+		v.y = (1.0 - abs(p.x)) * sy;
+	}
+	return normalize(v);
+}
+
+uint pack_u8x4(float r, float g, float b, float a) {
+	uint ur = uint(clamp(r, 0.0, 1.0) * 255.0 + 0.5);
+	uint ug = uint(clamp(g, 0.0, 1.0) * 255.0 + 0.5);
+	uint ub = uint(clamp(b, 0.0, 1.0) * 255.0 + 0.5);
+	uint ua = uint(clamp(a, 0.0, 1.0) * 255.0 + 0.5);
+	return ur | (ug << uint(8)) | (ub << uint(16)) | (ua << uint(24));
+}
+#endif
+
+#ifndef _FULL
+struct core_hit {
+	bool   hit;
+	float3 pos;
 	float3 n;
 	float3 ng;
-	float3 wo;
-	float  ndotv;
-	float3 tangent;
-	float3 binormal;
-	float3 diffuse_weight;
-	float3 f0;
-	float  specular_chance;
-	float  alpha;
-	float  alpha2;
-	float  lambda_v;
-	float3 emission;
-#ifdef _TRANSLUCENCY
-	float3 weight;
-#endif
-	int    kind; // 0 = miss, 1 = opaque, 2 = emission, 3 = fallback (special material)
+	float3 texcolor;
+	float  rough;
+	float  metal;
 };
 
-surface_frame eval_primary_hit(float3 ro, float3 rd, float uv_scale, float env_str, float env_angle, bool hide_env) {
-	surface_frame sf;
-	sf.hit             = float3(0.0, 0.0, 0.0);
-	sf.n               = float3(0.0, 0.0, 1.0);
-	sf.ng              = float3(0.0, 0.0, 1.0);
-	sf.wo              = -rd;
-	sf.ndotv           = 1.0;
-	sf.tangent         = float3(1.0, 0.0, 0.0);
-	sf.binormal        = float3(0.0, 1.0, 0.0);
-	sf.diffuse_weight  = float3(0.0, 0.0, 0.0);
-	sf.f0              = float3(0.04, 0.04, 0.04);
-	sf.specular_chance = 0.5;
-	sf.alpha           = 0.25;
-	sf.alpha2          = 0.0625;
-	sf.lambda_v        = 0.0;
-	sf.emission        = float3(0.0, 0.0, 0.0);
-#ifdef _TRANSLUCENCY
-	sf.weight          = float3(1.0, 1.0, 1.0);
-#endif
-	sf.kind            = 0;
+core_hit core_trace_hit(float3 ro, float3 rd, float uv_scale) {
+	core_hit res;
+	res.hit      = false;
+	res.pos      = float3(0.0, 0.0, 0.0);
+	res.n        = float3(0.0, 0.0, 1.0);
+	res.ng       = float3(0.0, 0.0, 1.0);
+	res.texcolor = float3(0.0, 0.0, 0.0);
+	res.rough    = 0.5;
+	res.metal    = 0.0;
 
 	ray_query q;
 	ray_query_trace(q, scene, make_ray(ro, rd, 0.0001));
 	if (!ray_query_hit(q)) {
-		if (hide_env) {
-			sf.emission = float3(0.0275, 0.0275, 0.0275);
-		}
-		else {
-			sf.emission = env_radiance_uv(equirect(rd, env_angle), env_str);
-		}
-		return sf;
+		return res;
 	}
-
+	res.hit             = true;
+	float  ray_t        = ray_query_distance(q);
 	uint   g            = ray_query_geometry(q);
 	float2 barycentrics = ray_query_barycentrics(q);
-	uint4  a0           = ray_query_vertex(q, 0); // posxy, poszw, nor, tex
+	uint4  a0           = ray_query_vertex(q, 0);
 	uint4  a1           = ray_query_vertex(q, 1);
 	uint4  a2           = ray_query_vertex(q, 2);
 
-	float2 uv0    = s16_to_f32(a0.w);
-	float2 uv1    = s16_to_f32(a1.w);
-	float2 uv2    = s16_to_f32(a2.w);
-	float2 ftc    = frac(hit_attribute2d(uv0, uv1, uv2, barycentrics) * uv_scale);
-	uint2  size0  = geometry_texture0_size(g);
-	uint2  size1  = geometry_texture1_size(g);
-	uint2  size2  = geometry_texture2_size(g);
-	uint2  texel0 = uint2(ftc * float2(size0));
-	uint2  texel1 = uint2(ftc * float2(size1));
-	uint2  texel2 = uint2(ftc * float2(size2));
+	float2 vuv = hit_attribute2d(s16_to_f32(a0.w), s16_to_f32(a1.w), s16_to_f32(a2.w), barycentrics);
+	float2 ftc = frac(vuv * uv_scale);
+	float4 t0  = geometry_texture0(g, uint2(ftc * float2(geometry_texture0_size(g))));
+	float4 t2  = geometry_texture2(g, uint2(ftc * float2(geometry_texture2_size(g))));
 
-	// Issue texture fetches back-to-back to overlap memory latency with vertex/normal math
-	float4 tex0 = geometry_texture0(g, texel0);
-	float4 tex1 = geometry_texture1(g, texel1);
-	float4 tex2 = geometry_texture2(g, texel2);
-
-	float ray_t = ray_query_distance(q);
-	sf.hit      = ro + rd * ray_t;
-
-	float2 zw0 = s16_to_f32(a0.y);
-	float2 zw1 = s16_to_f32(a1.y);
-	float2 zw2 = s16_to_f32(a2.y);
-	float3 vp0 = float3(s16_to_f32(a0.x), zw0.x);
-	float3 vp1 = float3(s16_to_f32(a1.x), zw1.x);
-	float3 vp2 = float3(s16_to_f32(a2.x), zw2.x);
-	float3 vn0 = float3(s16_to_f32(a0.z), zw0.y);
-	float3 vn1 = float3(s16_to_f32(a1.z), zw1.y);
-	float3 vn2 = float3(s16_to_f32(a2.z), zw2.y);
-
-	float3 n_object = hit_attribute(vn0, vn1, vn2, barycentrics);
-	float3 e1       = vp1 - vp0;
-	float3 e2       = vp2 - vp0;
-	float3 ng       = cross(e1, e2);
-	if (dot(ng, ng) <= 0.00000000000000000001) {
-		ng = n_object;
+	res.pos      = ro + rd * ray_t;
+	float2 zw0   = s16_to_f32(a0.y);
+	float2 zw1   = s16_to_f32(a1.y);
+	float2 zw2   = s16_to_f32(a2.y);
+	float3 vp0   = float3(s16_to_f32(a0.x), zw0.x);
+	float3 ng_o  = cross(float3(s16_to_f32(a1.x), zw1.x) - vp0, float3(s16_to_f32(a2.x), zw2.x) - vp0);
+	float3 n_obj = hit_attribute(float3(s16_to_f32(a0.z), zw0.y), float3(s16_to_f32(a1.z), zw1.y), float3(s16_to_f32(a2.z), zw2.y), barycentrics);
+	if (dot(ng_o, ng_o) <= 0.00000000000000000001) {
+		ng_o = n_obj;
 	}
-	if (dot(ng, n_object) < 0.0) {
-		ng = -ng;
+	if (dot(ng_o, n_obj) < 0.0) {
+		ng_o = -ng_o;
 	}
-
-	float3x3 obj_to_world = ray_query_object_to_world(q);
-	float3   n            = normalize(obj_to_world * n_object);
-	ng                    = normalize(obj_to_world * ng);
-	bool     back_face    = dot(ng, rd) > 0.0;
-	if (back_face) {
+	float3x3 o2w  = ray_query_object_to_world(q);
+	float3   mc0  = o2w * float3(1.0, 0.0, 0.0);
+	float3   mc1  = o2w * float3(0.0, 1.0, 0.0);
+	float3   mc2  = o2w * float3(0.0, 0.0, 1.0);
+	float3   mr0  = cross(mc1, mc2);
+	float3   mr1  = cross(mc2, mc0);
+	float3   mr2  = cross(mc0, mc1);
+	float    mdet = dot(mc0, mr0);
+	float3   no   = mr0 * n_obj.x + mr1 * n_obj.y + mr2 * n_obj.z;
+	float3   ngo  = mr0 * ng_o.x + mr1 * ng_o.y + mr2 * ng_o.z;
+	if (mdet < 0.0) {
+		no  = -no;
+		ngo = -ngo;
+	}
+	float3 n  = normalize(no);
+	float3 ng = normalize(ngo);
+	if (dot(ng, rd) > 0.0) {
 		ng = -ng;
 		n  = -n;
 	}
-
-	float3 texcolor = srgb_to_linear(tex0.rgb);
-
-#ifdef _SUBSURFACE
-	int  matid          = int(tex1.a * 255.0 + 0.5) % 3;
-	bool medium_surface = matid == 2;
-#else
-#ifdef _EMISSION
-	int  matid          = int(tex1.a * 255.0 + 0.5) % 3;
-#endif
-	bool medium_surface = false;
-#endif
-
-#ifdef _TRANSLUCENCY
-	if (!medium_surface && !ray_query_front_face(q)) {
-		sf.weight = pow(max(texcolor, 0.001), ray_t * tex0.a);
-	}
-#endif
-
-#ifdef _EMISSION
-	if (matid == 1) {
-#ifdef _TRANSLUCENCY
-		sf.emission = sf.weight * texcolor * 100.0;
-#else
-		sf.emission = texcolor * 100.0;
-#endif
-		sf.kind     = 2;
-		return sf;
-	}
-#endif
-
-#ifdef _SUBSURFACE
-	if (medium_surface) {
-		sf.kind = 3;
-		return sf;
-	}
-#endif
-
-#ifdef _TRANSLUCENCY
-	if (tex0.a < 1.0) {
-		sf.kind = 3;
-		return sf;
-	}
-#endif
-
-	if (size1.x > uint(1) || abs(tex1.r - 0.5) > 0.01 || abs(tex1.g - 0.5) > 0.01) {
-		tangent_basis uv_basis = create_uv_basis_edges(e1, e2, uv0, uv1, uv2, normalize(n_object));
-		float3        uv_t     = obj_to_world * uv_basis.tangent;
-		float3        uv_b     = obj_to_world * uv_basis.binormal;
-		uv_t                   = normalize(uv_t - n * dot(n, uv_t));
-		uv_b                   = normalize(uv_b - n * dot(n, uv_b) - uv_t * dot(uv_t, uv_b));
-		if (back_face) {
-			uv_b = -uv_b;
-		}
-		float3 tn = normalize(tex1.rgb * 2.0 - 1.0);
-		n         = normalize(uv_t * tn.x - uv_b * tn.y + n * tn.z);
-		if (dot(n, ng) < 0.0001) {
-			n = normalize(n + ng * (0.0001 - dot(n, ng)));
-		}
-	}
-
-	float3 wo    = -rd;
-	float  ndotv = dot(n, wo);
-	if (ndotv < 0.001) {
-		n           = normalize(n + wo * (0.001 - ndotv));
-		float ndotg = dot(n, ng);
-		if (ndotg < 0.001) {
-			n = normalize(n + ng * (0.001 - ndotg));
-		}
-		ndotv = max(dot(n, wo), 0.001);
-	}
-
-	tangent_basis nbasis = create_basis(n);
-	float3        albedo = surface_albedo(texcolor, tex2.b);
-	float3        f0     = surface_specular(texcolor, tex2.b);
-	float         rough  = tex2.g;
-	float3        spec_w = spec_directional_albedo(f0, ndotv, rough);
-	float3        diff_w = albedo * (1.0 - spec_w);
-	float         ls     = luma(spec_w);
-	float         ld     = luma(diff_w);
-	float         sc     = clamp(ls / max(ls + ld, 0.00001), 0.05, 0.995);
-	float         alpha  = max(rough * rough, 0.001);
-	float         alpha2 = alpha * alpha;
-
-	sf.n               = n;
-	sf.ng              = ng;
-	sf.wo              = wo;
-	sf.ndotv           = ndotv;
-	sf.tangent         = nbasis.tangent;
-	sf.binormal        = nbasis.binormal;
-	sf.diffuse_weight  = diff_w;
-	sf.f0              = f0;
-	sf.specular_chance = sc;
-	sf.alpha           = alpha;
-	sf.alpha2          = alpha2;
-	sf.lambda_v        = smith_lambda(ndotv, alpha2);
-	sf.kind            = 1;
-	return sf;
+	res.n        = n;
+	res.ng       = ng;
+	res.texcolor = srgb_to_linear(t0.rgb);
+	res.rough    = t2.g;
+	res.metal    = t2.b;
+	return res;
 }
 
-float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, float3 ro, float3 rd, float3 throughput, float bsdf_pdf, int start_i, int init_scatters,
-                  float env_str, float env_angle, float uv_scale, bool hide_env, bool use_env, bool has_volumes, bool has_fog, bool has_matid) {
-	float3 accum = float3(0.0, 0.0, 0.0);
-	float  rmin  = 0.0001;
+float3 trace_samples(uint2 px, uint2 dim, int base_sample, int total_samples, int primary_base, int split, sampler_cache cache, int frame) {
+	float3 accum           = float3(0.0, 0.0, 0.0);
+	int    primary_samples = total_samples / split;
+
+	for (int p = 0; p < primary_samples; p += 1) {
+		int    ray_idx = primary_base + p;
+		float2 xy      = float2(px);
+		xy.x += rnd(px, ray_idx, 0, cache, frame);
+		xy.y += rnd(px, ray_idx, 1, cache, frame);
+		float3 cam_rd  = camera_ray_direction(xy / float2(dim) * 2.0 - 1.0, constant_buffer.eye.xyz);
+
+		core_hit ph = core_trace_hit(constant_buffer.eye.xyz, cam_rd, constant_buffer.params0.z);
+		if (!ph.hit) {
+			float3 texenv = float3(0.0275, 0.0275, 0.0275);
+			if (constant_buffer.params0.x >= 0.0) {
+				texenv = env_radiance_uv(equirect(cam_rd, constant_buffer.params0.y), abs(constant_buffer.params0.x));
+			}
+			accum += clamp(texenv, 0.0, 8.0) * float(split);
+			continue;
+		}
+		float3 p_wo = -cam_rd;
+		float  p_nv = dot(ph.n, p_wo);
+		if (p_nv < 0.001) {
+			ph.n = normalize(ph.n + p_wo * (0.001 - p_nv));
+			float ndotg = dot(ph.n, ph.ng);
+			if (ndotg < 0.001) {
+				ph.n = normalize(ph.n + ph.ng * (0.001 - ndotg));
+			}
+		}
+
+		for (int sub = 0; sub < split; sub += 1) {
+			int    sample_index = base_sample + p * split + sub;
+			float3 ro           = ph.pos;
+			float3 rd           = float3(0.0, 0.0, 1.0);
+			float3 throughput   = float3(1.0, 1.0, 1.0);
+			float  bsdf_pdf     = -1.0;
+
+			for (int i = 0; i < DEPTH; i += 1) {
+				int    dim_base = DIM_BOUNCE + i * DIM_PER_BOUNCE;
+				float3 hit;
+				float3 n;
+				float3 ng;
+				float3 texcolor;
+				float  roughness;
+				float  metalness;
+				float3 wo;
+				float  ndotv;
+
+				if (i == 0) {
+					hit       = ph.pos;
+					n         = ph.n;
+					ng        = ph.ng;
+					texcolor  = ph.texcolor;
+					roughness = ph.rough;
+					metalness = ph.metal;
+					wo        = normalize(constant_buffer.eye.xyz - hit);
+					ndotv     = max(dot(n, wo), 0.001);
+				}
+				else {
+					core_hit ch = core_trace_hit(ro, rd, constant_buffer.params0.z);
+					if (!ch.hit) {
+						float2 env_uv = equirect(rd, constant_buffer.params0.y);
+						float3 texenv = env_radiance_uv(env_uv, abs(constant_buffer.params0.x));
+						float  weight = 1.0;
+#ifdef _ENV_SAMPLING
+						if (bsdf_pdf > 0.0 && env_sampling()) {
+							weight = mis_weight(bsdf_pdf, env_pdf_uv(env_uv, rd.z));
+						}
+#endif
+						accum += clamp(throughput * texenv * weight, 0.0, 8.0);
+						break;
+					}
+					hit       = ch.pos;
+					n         = ch.n;
+					ng        = ch.ng;
+					texcolor  = ch.texcolor;
+					roughness = ch.rough;
+					metalness = ch.metal;
+					wo        = -rd;
+					ndotv     = dot(n, wo);
+					if (ndotv < 0.001) {
+						break;
+					}
+				}
+
+				float3 albedo          = surface_albedo(texcolor, metalness);
+				float3 f0              = surface_specular(texcolor, metalness);
+				float3 spec_weight     = spec_directional_albedo(f0, ndotv, roughness);
+				float3 diffuse_weight  = albedo * (1.0 - spec_weight);
+				float  ls              = luma(spec_weight);
+				float  ld              = luma(diffuse_weight);
+				float  specular_chance = clamp(ls / max(ls + ld, 0.00001), 0.05, 0.995);
+				float  alpha           = max(roughness * roughness, 0.001);
+				float  alpha2          = alpha * alpha;
+				float  lambda_v        = smith_lambda(ndotv, alpha2);
+
+#ifdef _ENV_SAMPLING
+				if (env_sampling()) {
+					env_sample light     = sample_env_rng(px, sample_index, dim_base + DIM_LIGHT, cache, frame, constant_buffer.params0.y);
+					float3     wl        = light.dir;
+					float      pdf_light = light.pdf;
+					if (pdf_light > 0.0 && dot(wl, ng) > 0.0 && dot(wl, n) > 0.0) {
+						float4 eval  = bsdf_eval(wl, n, wo, ndotv, diffuse_weight, f0, alpha2, lambda_v, specular_chance);
+						float3 f_cos = eval.xyz;
+						if (max(max(f_cos.r, f_cos.g), f_cos.b) > 0.0) {
+							float3 contrib = throughput * f_cos * env_radiance_uv(light.uv, abs(constant_buffer.params0.x)) * (mis_weight(pdf_light, eval.w) / pdf_light);
+							float  sh_s    = shadow_rr_scale(contrib, i, warp_rr_u(px, sample_index, i + 17, frame));
+							if (sh_s > 0.0 && !occluded(offset_ray(hit, ng, wl), wl)) {
+								accum += clamp(contrib * sh_s, 0.0, 8.0);
+							}
+						}
+					}
+				}
+#endif
+				if (i + 1 >= DEPTH) {
+					break;
+				}
+				tangent_basis nbasis   = create_basis(n);
+				float3        tangent  = nbasis.tangent;
+				float3        binormal = nbasis.binormal;
+				float         f        = rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame);
+				float         u1       = rnd(px, sample_index, dim_base + DIM_DIR, cache, frame);
+				float         u2       = rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame);
+
+				float next_ndoth = 0.0;
+				float next_ndotl = 0.0;
+				if (f < specular_chance) {
+					float3 v_local = float3(dot(wo, tangent), dot(wo, binormal), ndotv);
+					float3 h_local = sample_ggx_vndf(v_local, alpha, u1, u2);
+					float3 l_local = reflect(-v_local, h_local);
+					if (l_local.z <= 0.0) {
+						break;
+					}
+					rd         = tangent * l_local.x + binormal * l_local.y + n * l_local.z;
+					next_ndoth = max(h_local.z, 0.0);
+					next_ndotl = l_local.z;
+					float lambda_l   = smith_lambda(l_local.z, alpha2);
+					float g2_over_g1 = (1.0 + lambda_v) / (1.0 + lambda_v + lambda_l);
+					throughput *= f_schlick(f0, max(dot(v_local, h_local), 0.0)) * (g2_over_g1 / specular_chance);
+				}
+				else {
+					rd         = cos_weighted_direction(tangent, binormal, n, u1, u2);
+					next_ndotl = sqrt(max(0.0, 1.0 - u1));
+					float3 h   = normalize(wo + rd);
+					next_ndoth = max(dot(n, h), 0.0);
+					throughput *= diffuse_weight / (1.0 - specular_chance);
+				}
+				if (dot(rd, ng) <= 0.0 || max(max(throughput.r, throughput.g), throughput.b) <= 0.0) {
+					break;
+				}
+#ifdef _ENV_SAMPLING
+				if (i == 1) {
+					float p_rr = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.1, 0.95);
+					if (p_rr < 0.95) {
+						float u_rr = hash_unorm(pixel_hash(px, sample_index, dim_base + 577));
+						if (u_rr > p_rr) {
+							break;
+						}
+						throughput *= (1.0 / p_rr);
+					}
+				}
+				bsdf_pdf = bsdf_pdf_from_ndoth(next_ndoth, next_ndotl, ndotv, alpha2, lambda_v, specular_chance);
+#endif
+				ro = offset_ray(hit, ng, rd);
+			}
+		}
+	}
+	return accum;
+}
+#else
+float3 trace_samples(uint2 px, uint2 dim, int base_sample, int total_samples, int primary_base, int split, sampler_cache cache, int frame) {
+	float  env_str     = abs(constant_buffer.params0.x);
+	float  env_angle   = constant_buffer.params0.y;
+	float  uv_scale    = constant_buffer.params0.z;
+	bool   hide_env    = constant_buffer.params0.x < 0.0;
+#ifdef _ENV_SAMPLING
+	bool   use_env     = env_sampling();
+#else
+	bool   use_env     = false;
+#endif
+#ifdef _VOLUMES
+	bool   has_volumes = constant_buffer.params1.y > 0.0;
+#else
+	bool   has_volumes = false;
+#endif
+#ifdef _FOG
+	bool   has_fog     = constant_buffer.params2.w > 0.0;
+#else
+	bool   has_fog     = false;
+#endif
+	uint   matid_mask  = uint(constant_buffer.params3.y);
+	uint   medium_mask = uint(constant_buffer.params3.z);
+	uint   trans_mask  = uint(constant_buffer.params3.w);
+	uint   hair_mask   = uint(constant_buffer.params4.x);
+#ifdef _DOF
+	float4 lens    = lens_focus();
+#else
+	float3 eye_pos = constant_buffer.eye.xyz;
+#endif
+
+	// Primary-hit cache reused across split subpaths (packed to 7 regs to avoid spills)
+	float3 p_hit   = float3(0.0, 0.0, 0.0);
+	uint   p_n     = uint(0);
+	uint   p_ng    = uint(0);
+	uint   p_mat   = uint(0);
+	float  p_metal = -1.0;
+
+	float3 accum           = float3(0.0, 0.0, 0.0);
+	int    primary_samples = total_samples / split;
+
+	int    p            = 0;
+	int    sub          = 0;
+	int    i            = -1;
+	int    sample_index = 0;
+	float3 ro           = float3(0.0, 0.0, 0.0);
+	float3 rd           = float3(0.0, 0.0, 1.0);
+	float3 throughput   = float3(1.0, 1.0, 1.0);
+	float  bsdf_pdf     = -1.0;
+#ifdef _GRAINS
+	float  rmin         = 0.0001;
+#endif
 #ifdef _ROULETTE
-	int scatters = init_scatters;
+	int scatters = 0;
 #endif
 #ifdef _SUBSURFACE
-	int    medium_depth = 0;
-	float  medium_sigma = 0.0;
-	float3 medium_color = float3(1.0, 1.0, 1.0);
+	int    medium_depth    = 0;
+	float  medium_sigma    = 0.0;
+	float3 medium_log2_col = float3(0.0, 0.0, 0.0);
+#endif
+#ifdef _TRANSLUCENCY
+	int translucent_depth = 0;
 #endif
 #ifdef _GRAINS
 	bool   in_grains     = false;
@@ -1356,39 +2080,124 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 	float  grain_metal   = 0.0;
 	int    grain_bounces = 0;
 #endif
-	int lead = 0; // Iterations the camera ray spent crossing into the grains, before it met anything
+	int lead = 0;
 
-	for (int i = start_i; i < DEPTH; i += 1) {
+	while (p < primary_samples) {
+		if (i >= DEPTH) {
+			sub += 1;
+			if (sub >= split) {
+				sub = 0;
+				p  += 1;
+			}
+			if (p >= primary_samples) {
+				break;
+			}
+			i = -1;
+		}
+		if (i < 0) {
+			if (sub == 0) {
+				p_metal = -1.0;
+			}
+			sample_index = base_sample + p * split + sub;
+			if (sub == 0 || p_metal < 0.0) {
+				int ray_idx = sample_index;
+				if (sub == 0) {
+					ray_idx = primary_base + p;
+				}
+#ifdef _DOF
+				ray cr = camera_ray(px, dim, ray_idx, cache, frame, lens);
+				ro     = cr.origin;
+				rd     = cr.direction;
+#else
+				float2 xy = float2(px);
+				xy.x += rnd(px, ray_idx, 0, cache, frame);
+				xy.y += rnd(px, ray_idx, 1, cache, frame);
+				ro = eye_pos;
+				rd = camera_ray_direction(xy / float2(dim) * 2.0 - 1.0, eye_pos);
+#endif
+			}
+			throughput        = float3(1.0, 1.0, 1.0);
+			bsdf_pdf          = -1.0;
+#ifdef _GRAINS
+			rmin              = 0.0001;
+			in_grains         = false;
+			grain_bounces     = 0;
+#endif
+#ifdef _ROULETTE
+			scatters          = 0;
+#endif
+#ifdef _SUBSURFACE
+			medium_depth      = 0;
+			medium_sigma      = 0.0;
+			medium_log2_col   = float3(0.0, 0.0, 0.0);
+#endif
+#ifdef _TRANSLUCENCY
+			translucent_depth = 0;
+#endif
+			lead              = 0;
+			i                 = 0;
+		}
 		int dim_base = DIM_BOUNCE + i * DIM_PER_BOUNCE;
 
-		// Shading point, from a surface or a grain
-		float3   hit        = float3(0.0, 0.0, 0.0);
-		float3   n          = float3(0.0, 0.0, 1.0);
-		float3   ng         = float3(0.0, 0.0, 1.0);
-		float3   texcolor   = float3(0.0, 0.0, 0.0);
-		float4   tex0       = float4(0.0, 0.0, 0.0, 1.0);
-		float4   tex1       = float4(0.0, 0.0, 0.0, 0.0);
-		float4   tex2       = float4(0.0, 0.0, 0.0, 0.0);
-		bool     back_face  = false;
-		bool     normal_map = false;
-		uint2    size1      = uint2(uint(1), uint(1));
-		float3   e1         = float3(1.0, 0.0, 0.0);
-		float3   e2         = float3(0.0, 1.0, 0.0);
-		float2   uv0        = float2(0.0, 0.0);
-		float2   uv1        = float2(0.0, 0.0);
-		float2   uv2        = float2(0.0, 0.0);
-		float3   n_object   = float3(0.0, 0.0, 1.0);
-		float3x3 obj_to_world;
-		bool     grain_shade = false;
+			// Shading point, from a surface or a grain
+			float3 hit         = float3(0.0, 0.0, 0.0);
+			float3 n           = float3(0.0, 0.0, 1.0);
+			float3 ng          = float3(0.0, 0.0, 1.0);
+			float3 texcolor    = float3(0.0, 0.0, 0.0);
+			float  roughness   = 0.5;
+			float  metalness   = 0.0;
+#ifdef _GRAINS
+			bool   grain_shade = false;
+#endif
+			float3 wo          = -rd;
+			float  ndotv       = 1.0;
 
-		ray_query q;
-		ray_query_trace(q, scene, make_ray(ro, rd, rmin));
-		rmin           = 0.0001;
-		bool scene_hit = ray_query_hit(q);
+			if (i == 0 && p_metal >= 0.0) {
+				hit       = p_hit;
+				wo        = normalize(constant_buffer.eye.xyz - p_hit);
+				n         = unpack_oct(p_n);
+				ng        = unpack_oct(p_ng);
+				float3 c  = float3(float(p_mat & uint(255)), float((p_mat >> uint(8)) & uint(255)), float((p_mat >> uint(16)) & uint(255))) * (1.0 / 255.0);
+				texcolor  = srgb_to_linear(c);
+				roughness = float(p_mat >> uint(24)) * (1.0 / 255.0);
+				metalness = p_metal;
+				ndotv     = max(dot(n, wo), 0.001);
+			}
+			else {
+				bool     special_primary = false;
+				float4   tex0            = float4(0.0, 0.0, 0.0, 1.0);
+				float4   tex1            = float4(0.0, 0.0, 0.0, 0.0);
+				float4   tex2            = float4(0.0, 0.0, 0.0, 0.0);
+				bool     back_face       = false;
+				bool     normal_map      = false;
+				uint2    size1           = uint2(uint(1), uint(1));
+				float3   e1              = float3(1.0, 0.0, 0.0);
+				float3   e2              = float3(0.0, 1.0, 0.0);
+				float2   uv0             = float2(0.0, 0.0);
+				float2   uv1             = float2(0.0, 0.0);
+				float2   uv2             = float2(0.0, 0.0);
+				float3   n_object        = float3(0.0, 0.0, 1.0);
+				float3x3 obj_to_world;
+
+				ray_query q;
+#ifdef _GRAINS
+				ray_query_trace(q, scene, make_ray(ro, rd, rmin));
+				rmin           = 0.0001;
+#else
+				ray_query_trace(q, scene, make_ray(ro, rd, 0.0001));
+#endif
+				bool scene_hit = ray_query_hit(q);
 
 #ifdef _FOG
+		bool can_fog = has_fog;
+#ifdef _GRAINS
+		can_fog = can_fog && !in_grains;
+#endif
+#ifdef _SUBSURFACE
+		can_fog = can_fog && medium_depth == 0;
+#endif
 		float fog_t = -1.0;
-		if (has_fog && !in_grains && medium_depth == 0) {
+		if (can_fog) {
 			float fseg = 100.0;
 			if (scene_hit) {
 				fseg = ray_query_distance(q);
@@ -1400,7 +2209,11 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 
 #ifdef _VOLUMES
 		// Through the smoke and flame on the way to the hit
-		if (has_volumes && !in_grains) {
+		bool can_vol = has_volumes;
+#ifdef _GRAINS
+		can_vol = can_vol && !in_grains;
+#endif
+		if (can_vol) {
 			float seg = 100.0;
 			if (scene_hit) {
 				seg = ray_query_distance(q);
@@ -1418,15 +2231,21 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 #endif
 			float tau_target = 0.0 - log(max(1.0 - u_vol, 0.0000001));
 			float jitter     = hash_unorm(pixel_hash(px, sample_index, dim_base + 977));
-			float step_cells = 4.0; // Coarser after a bounce
+			float step_cells = 2.0; // Coarser after a bounce
 			if (i == lead) {
-				step_cells = 2.0;
+				step_cells = 0.5;
 			}
 			uint        seed = pixel_hash(px, sample_index, dim_base + 1931);
 			volume_path vp   = volume_march(ro, rd, seg, tau_target, jitter, step_cells, seed, false);
-			accum += throughput * vp.emission;
+			if (i == lead) {
+				accum += throughput * vp.emission;
+			}
+			else {
+				accum += clamp(throughput * vp.emission, 0.0, 12.0);
+			}
 			if (vp.state == 2) {
-				break;
+				i = DEPTH;
+				continue;
 			}
 			throughput *= vp.trans;
 			if (vp.state == 1) {
@@ -1434,7 +2253,8 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 				if (scatters >= rr_start) {
 					float rr = roulette(throughput, rnd(px, sample_index, dim_base + DIM_RR, cache, frame));
 					if (rr == 0.0) {
-						break;
+						i = DEPTH;
+						continue;
 					}
 					throughput *= rr;
 				}
@@ -1457,6 +2277,7 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 #ifdef _ENV_SAMPLING
 				bsdf_pdf = VOLUME_PHASE;
 #endif
+				i += 1;
 				continue;
 			}
 		}
@@ -1469,7 +2290,8 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 			if (scatters >= rr_start) {
 				float rr = roulette(throughput, rnd(px, sample_index, dim_base + DIM_RR, cache, frame));
 				if (rr == 0.0) {
-					break;
+					i = DEPTH;
+					continue;
 				}
 				throughput *= rr;
 			}
@@ -1492,6 +2314,7 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 #ifdef _ENV_SAMPLING
 			bsdf_pdf = hg_phase(dot(prev_dir, rd), FOG_ANISOTROPY);
 #endif
+			i += 1;
 			continue;
 		}
 #endif
@@ -1509,7 +2332,8 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 			}
 			gh = trace_grains(ro, rd, grain_p0, grain_n, false, t_limit);
 			if (gh.state == 0) {
-				break;
+				i = DEPTH;
+				continue;
 			}
 			if (gh.state == 1) {
 				grain_shade = true;
@@ -1520,8 +2344,43 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 		}
 #endif
 
+#ifdef _GRAINS
 		if (!grain_shade) {
+#endif
 			if (!scene_hit) {
+#ifdef _SUBSURFACE
+				if (medium_depth > 0) {
+					// Open-body volumetric scattering (e.g., deep ocean plane with no seabed below)
+					float sigma = medium_sigma * float(medium_depth);
+					if (sigma <= 0.0001) {
+						i = DEPTH;
+						continue;
+					}
+					float ts = -log(max(1.0 - rnd(px, sample_index, dim_base + DIM_MEDIUM, cache, frame), 0.0000001)) / sigma;
+					throughput *= exp2(medium_log2_col * ts);
+					if (max(max(throughput.r, throughput.g), throughput.b) <= 0.0001) {
+						i = DEPTH;
+						continue;
+					}
+#ifdef _ROULETTE
+					if (scatters >= rr_start) {
+						float rr = roulette(throughput, warp_rr_u(px, sample_index, i, frame));
+						if (rr == 0.0) {
+							i = DEPTH;
+							continue;
+						}
+						throughput *= rr;
+					}
+					scatters += 1;
+#endif
+					ro       = ro + rd * ts;
+					rd       = uniform_sphere(rnd(px, sample_index, dim_base + DIM_MEDIUM + 1, cache, frame),
+					                          rnd(px, sample_index, dim_base + DIM_MEDIUM + 2, cache, frame));
+					bsdf_pdf = -1.0;
+					i += 1;
+					continue;
+				}
+#endif
 				float3 texenv;
 				float  weight = 1.0;
 				if (i == lead && hide_env) {
@@ -1536,8 +2395,16 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 					}
 #endif
 				}
-				accum += clamp(throughput * texenv * weight, 0.0, 8.0);
-				break;
+				float3 sky = clamp(throughput * texenv * weight, 0.0, 8.0);
+				if (split > 1 && sub == 0 && i == 0 && !has_volumes && !has_fog) {
+					accum += sky * float(split);
+					sub = split;
+					i = DEPTH;
+					continue;
+				}
+				accum += sky;
+				i = DEPTH;
+				continue;
 			}
 
 			float ray_t = ray_query_distance(q);
@@ -1551,12 +2418,17 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 					ts = -log(max(1.0 - rnd(px, sample_index, dim_base + DIM_MEDIUM, cache, frame), 0.0000001)) / sigma;
 				}
 				if (ts < ray_t) {
-					throughput *= pow(max(medium_color, float3(0.001, 0.001, 0.001)), ts);
+					throughput *= exp2(medium_log2_col * ts);
+					if (max(max(throughput.r, throughput.g), throughput.b) <= 0.0001) {
+						i = DEPTH;
+						continue;
+					}
 #ifdef _ROULETTE
 					if (scatters >= rr_start) {
-						float rr = roulette(throughput, rnd(px, sample_index, dim_base + DIM_RR, cache, frame));
+						float rr = roulette(throughput, warp_rr_u(px, sample_index, i, frame));
 						if (rr == 0.0) {
-							break;
+							i = DEPTH;
+							continue;
 						}
 						throughput *= rr;
 					}
@@ -1566,9 +2438,14 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 					rd       = uniform_sphere(rnd(px, sample_index, dim_base + DIM_MEDIUM + 1, cache, frame),
 					                          rnd(px, sample_index, dim_base + DIM_MEDIUM + 2, cache, frame));
 					bsdf_pdf = -1.0; // Not covered by light sampling
+					i += 1;
 					continue;
 				}
-				throughput *= pow(max(medium_color, float3(0.001, 0.001, 0.001)), ray_t);
+				throughput *= exp2(medium_log2_col * ray_t);
+				if (max(max(throughput.r, throughput.g), throughput.b) <= 0.0001) {
+					i = DEPTH;
+					continue;
+				}
 			}
 #endif
 
@@ -1585,9 +2462,18 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 
 #ifdef _VOLUMES
 			if (volume_geometry(g)) {
-				// Spark, the only triangles of the gas the path tracer gets
-				accum += throughput * fire_color(vuv.x) * ((0.0 - max(vuv.y, -1.0)) * FIRE_EMISSION_SCALE);
-				break;
+				// Motion-blurred spark streak: emit additively and continue straight through so flames behind stay luminous
+				float3 semit = throughput * fire_color(vuv.x) * ((0.0 - max(vuv.y, -1.0)) * FIRE_EMISSION_SCALE);
+				if (i > lead) {
+					semit = clamp(semit, 0.0, 4.0);
+				}
+				accum += semit;
+				ro = ro + rd * (ray_t + 0.002);
+				i += 1;
+				if (i == lead + 1) {
+					lead = i;
+				}
+				continue;
 			}
 #endif
 
@@ -1601,13 +2487,20 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 			bool fetch_tex1 = false;
 			normal_map      = false;
 #else
-			bool fetch_tex1 = (i == 0) || has_matid;
-			normal_map      = i == 0;
+			bool fetch_tex1 = (i == lead) || geom_in_mask(g, matid_mask);
+			normal_map      = i == lead;
 #endif
 
 			bool is_grain = false;
 #ifdef _GRAINS
 			is_grain = grain_geometry(g);
+#endif
+			bool is_hair = false;
+#ifdef _HAIR
+			is_hair = (hair_mask != uint(0)) && geom_in_mask(g, hair_mask);
+			if (is_hair) {
+				fetch_tex1 = true;
+			}
 #endif
 			// Issue texture fetches back-to-back to overlap memory latency with vertex/normal math
 			if (!is_grain) {
@@ -1646,9 +2539,22 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 				ng = -ng;
 			}
 
-			obj_to_world = ray_query_object_to_world(q);
-			n            = normalize(obj_to_world * n_object);
-			ng           = normalize(obj_to_world * ng);
+			obj_to_world    = ray_query_object_to_world(q);
+			float3 mc0      = obj_to_world * float3(1.0, 0.0, 0.0);
+			float3 mc1      = obj_to_world * float3(0.0, 1.0, 0.0);
+			float3 mc2      = obj_to_world * float3(0.0, 0.0, 1.0);
+			float3 mr0      = cross(mc1, mc2);
+			float3 mr1      = cross(mc2, mc0);
+			float3 mr2      = cross(mc0, mc1);
+			float  mdet     = dot(mc0, mr0);
+			float3 n_out    = mr0 * n_object.x + mr1 * n_object.y + mr2 * n_object.z;
+			float3 ng_out   = mr0 * ng.x + mr1 * ng.y + mr2 * ng.z;
+			if (mdet < 0.0) {
+				n_out  = -n_out;
+				ng_out = -ng_out;
+			}
+			n  = normalize(n_out);
+			ng = normalize(ng_out);
 
 			back_face = dot(ng, rd) > 0.0;
 			if (back_face) {
@@ -1664,6 +2570,7 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 				if (back_face) {
 					// Leaving the sand, not a surface
 					ro = offset_ray(hit, ng, rd);
+					i += 1;
 					continue;
 				}
 				uint2  gtexel  = drawn_texel(g, texel0, size0);
@@ -1689,6 +2596,7 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 				float back = min(GRAIN_TOP / max(-dot(rd, grain_n), 0.05), ray_t * 0.999);
 				ro         = hit - rd * back;
 				rmin       = back + 0.0001;
+				i += 1;
 				continue;
 			}
 #endif
@@ -1703,7 +2611,7 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 #endif
 
 #ifdef _TRANSLUCENCY
-			if (!medium_surface && !ray_query_front_face(q)) {
+			if (!medium_surface && tex0.a < 1.0 && back_face && translucent_depth > 0) {
 				throughput *= pow(max(texcolor, 0.001), ray_t * tex0.a);
 			}
 #endif
@@ -1714,112 +2622,338 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 #else
 			if (int(tex1.a * 255.0 + 0.5) % 3 == 1) { // matid
 #endif
-				accum += throughput * texcolor * 100.0;
-				break;
-			}
-#endif
-
-#ifdef _SUBSURFACE
-			if (medium_surface) {
-				// Smooth to rough dielectric with ior = 1 + metallic
-				// Inside, 1 - occlusion sets the scattering density and base color the transmittance per unit of distance
-				float  ior      = 1.0 + tex2.b;
-				bool   entering = !back_face;
-				bool   crosses  = true;
-				float3 sdir     = rd;
-				if (ior > 1.001) {
-					float3        wo      = -rd;
-					tangent_basis mbasis  = create_basis(n);
-					float         malpha  = max(tex2.g * tex2.g, 0.001);
-					float3        v_local = float3(dot(wo, mbasis.tangent), dot(wo, mbasis.binormal), max(dot(wo, n), 0.001));
-					float3        h_local = sample_ggx_vndf(v_local, malpha, rnd(px, sample_index, dim_base + DIM_DIR, cache, frame),
-					                                        rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame));
-					float3        h       = normalize(mbasis.tangent * h_local.x + mbasis.binormal * h_local.y + n * h_local.z);
-					float         eta     = 1.0 / ior;
-					if (!entering) {
-						eta = ior;
-					}
-					float  cos_i = max(dot(wo, h), 0.0);
-					float3 t     = refract_dir(rd, h, eta);
-					if (rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame) < fresnel_dielectric(cos_i, eta) || dot(t, t) == 0.0) {
-						sdir    = reflect(rd, h);
-						crosses = false;
-						if (dot(sdir, ng) <= 0.0) {
-							sdir = reflect(rd, ng); // Microfacet pointed it below the surface
-						}
-					}
-					else {
-						sdir = normalize(t);
-						if (dot(sdir, ng) >= 0.0) {
-							sdir = rd;
-						}
-					}
+				float3 emit = throughput * texcolor * 100.0;
+				if (split > 1 && sub == 0 && i == 0 && !has_volumes && !has_fog) {
+					accum += emit * float(split);
+					sub = split;
+					i = DEPTH;
+					continue;
 				}
-				if (crosses) {
-					if (entering) {
-						medium_depth += 1;
-						medium_sigma = (1.0 - tex2.r) * (1.0 - tex2.r) * 16.0;
-						medium_color = texcolor;
-					}
-					else if (medium_depth > 0) {
-						medium_depth -= 1;
-					}
-				}
-				rd       = sdir;
-				ro       = offset_ray(hit, ng, sdir);
-				bsdf_pdf = -1.0; // Shadow rays stop at media boundaries, only this path reaches the light
+				accum += emit;
+				i = DEPTH;
 				continue;
 			}
 #endif
+
+#ifdef _HAIR
+			if (is_hair) {
+				bool   has_hmat = tex1.b <= 0.5;
+				float2 d1       = uv1 - uv0;
+				float2 d2       = uv2 - uv0;
+				if (has_hmat || dot(d1, d1) + dot(d2, d2) < 0.000001) {
+					float  d01   = dot(vn0, vn1);
+					float  d02   = dot(vn0, vn2);
+					float  d12   = dot(vn1, vn2);
+					float3 t_obj = vp2 - vp1;
+					if (d01 > 0.98 && d02 > 0.98) {
+						t_obj = e1;
+						if (dot(e2, e2) > dot(e1, e1)) {
+							t_obj = e2;
+						}
+					}
+					else if (d01 >= d02 && d01 >= d12) {
+						t_obj = e1;
+					}
+					else if (d02 >= d12) {
+						t_obj = e2;
+					}
+					float3 hair_t    = normalize(obj_to_world * t_obj);
+					float3 we1       = obj_to_world * e1;
+					float3 we2       = obj_to_world * e2;
+					float  hair_diam = clamp(sqrt(min(dot(we1, we1), dot(we2, we2))) * 1.45, 0.0008, 0.02);
+
+					float bm = clamp(tex2.g, 0.06, 1.0);
+					float bn = clamp(bm * 1.15, 0.16, 0.70);
+					float ct = 0.45;
+					float su = 0.28;
+					float rc = 0.20;
+					if (has_hmat) {
+						bn = clamp(tex2.r, 0.06, 1.0);
+						ct = clamp(tex2.b, 0.0, 1.0);
+						su = clamp(tex1.r, 0.0, 1.0);
+						rc = clamp(tex1.g, 0.0, 1.0);
+					}
+
+					float3 hb = clamp(texcolor, float3(0.002, 0.002, 0.002), float3(0.98, 0.98, 0.98));
+					if (rc > 0.001) {
+						uint  sh = hash_u32(uint(frac(uv0.x) * 32767.0 + 0.5) ^ hash_u32(uint(frac(uv0.y) * 32767.0 + 0.5) * uint(2654435761)));
+						float s1 = hash_unorm(sh);
+						float s2 = hash_unorm(hash_u32(sh + uint(17)));
+						hb       = clamp(hb * exp2((s1 - 0.5) * rc * 1.25) * lerp(float3(1.0, 1.0, 1.0), lerp(float3(0.92, 0.99, 1.08), float3(1.09, 0.99, 0.89), s2), rc), 0.002, 0.98);
+					}
+
+					float3 h_wo = -rd;
+					float  sto  = clamp(dot(h_wo, hair_t), -0.9999, 0.9999);
+					float  cto  = sqrt(max(1.0 - sto * sto, 0.000001));
+					float3 ur   = h_wo - hair_t * sto;
+					if (dot(ur, ur) > 0.00000001) {
+						ur = normalize(ur);
+					}
+					else {
+						ur = create_basis(hair_t).tangent;
+					}
+					float3 vr = cross(hair_t, ur);
+
+					// Chiang absorption, cuticle tilt shifts, lobe variances & Fresnel
+					float  dc  = 5.969 + bn * (-0.215 + bn * (2.532 + bn * (-10.73 + bn * 5.574)));
+					float3 lc  = log(hb) / max(dc, 0.5);
+					float3 sig = lc * lc;
+					float  to  = atan2(sto, cto);
+					float  alp = su * 0.1745329;
+					float  tr  = clamp(to - 2.0 * alp, -1.56, 1.56);
+					float  ttt = clamp(to + alp, -1.56, 1.56);
+					float  ttr = clamp(to + 4.0 * alp, -1.56, 1.56);
+					float4 cs0 = float4(cos(tr), sin(tr), cos(ttt), sin(ttt));
+					float2 cs2 = float2(cos(ttr), sin(ttr));
+
+					float  bmr  = lerp(bm, bm * 0.60, ct);
+					float  vref = clamp(bm * bm * 1.05, 0.004, 1.8);
+					float3 vv   = float3(clamp(bmr * bmr * 1.05, 0.003, 1.8), max(vref * 0.25, 0.003), min(vref * 4.0, 2.4));
+					float3 iv   = float3(1.0, 1.0, 1.0) / vv;
+					float3 e2v  = exp(-2.0 * iv);
+					float3 mn   = iv / max(float3(1.0, 1.0, 1.0) - e2v, float3(0.00001, 0.00001, 0.00001));
+					float  sw   = clamp((0.18 * bn + 0.72 * bn * bn) * 0.65, 0.08, 1.5);
+					float2 ts   = float2(sw, sw * 2.2);
+					float2 its  = float2(1.0, 1.0) / ts;
+					float2 tk   = exp(-PI * its);
+					float2 tn   = its / max((float2(1.0, 1.0) - tk) / (float2(1.0, 1.0) + tk), float2(0.00001, 0.00001));
+
+					float  hf0  = fresnel_dielectric(max(cto * 0.835, 0.02), 0.645161);
+					float  hfr  = clamp(hf0 * lerp(0.55, 1.55, ct) + ct * 0.028, 0.015, 0.88);
+					float  hint = clamp(0.14 + hf0 * 2.4, 0.16, 0.48);
+					float3 htr  = exp(-sig * (1.75 / sqrt(max(1.0 - sto * sto * 0.41623, 0.08))));
+					float  hrem = max(1.0 - hfr, 0.0);
+					float3 a_r  = float3(hfr, hfr, hfr);
+					float3 a_tt = htr * (hrem * (1.0 - hint));
+					float3 a_tr = htr * htr * (hrem * hint);
+					float3 w_p  = float3(max(luma(a_r), 0.001), max(luma(a_tt), 0.001), max(luma(a_tr), 0.001));
+					w_p         = w_p / (w_p.x + w_p.y + w_p.z);
+
+#ifdef _ENV_SAMPLING
+					if (use_env) {
+						env_sample lgt = sample_env_rng(px, sample_index, dim_base + DIM_LIGHT, cache, frame, env_angle);
+						if (lgt.pdf > 0.0) {
+							float  lst = clamp(dot(lgt.dir, hair_t), -0.9999, 0.9999);
+							float  lct = sqrt(max(1.0 - lst * lst, 0.000001));
+							float  lpa = abs(atan2(dot(lgt.dir, vr), dot(lgt.dir, ur)));
+							float4 he  = hair_eval_ang(a_r, a_tt, a_tr, w_p, iv, mn, its, tn, cs0, cs2, lst, lct, lpa);
+							if (he.w > 0.000001) {
+								float3 contrib = throughput * he.xyz * env_radiance_uv(lgt.uv, env_str) * (mis_weight(lgt.pdf, he.w) / lgt.pdf);
+								float  sh_s    = shadow_rr_scale(contrib, scatters, warp_rr_u(px, sample_index, i + 17, frame));
+								if (sh_s > 0.0) {
+									float3 so = hit + ng * 0.0004;
+									if (dot(lgt.dir, ng) < 0.0) {
+										so = hit + lgt.dir * hair_diam;
+									}
+									if (!occluded(so, lgt.dir)) {
+										accum += clamp(contrib * sh_s, 0.0, 8.0);
+									}
+								}
+							}
+						}
+					}
+#endif
+					if (i + 1 >= DEPTH) {
+						i = DEPTH;
+						continue;
+					}
+					float sel = rnd(px, sample_index, dim_base + DIM_SELECT2, cache, frame);
+					float u1  = rnd(px, sample_index, dim_base + DIM_DIR, cache, frame);
+					float u2  = rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame);
+					float u3  = hash_unorm(pixel_hash(px, sample_index, dim_base + 733));
+					float sti = 0.0;
+					float phi = 0.0;
+					float pa  = 0.0;
+					if (sel < w_p.x) {
+						sti      = hair_sample_sin_ti(cs0.x, cs0.y, vv.x, e2v.x, u1, u2);
+						float sp = clamp(2.0 * u3 - 1.0, -0.9999, 0.9999);
+						phi      = 2.0 * atan2(sp, sqrt(max(1.0 - sp * sp, 0.0)));
+						pa       = abs(phi);
+					}
+					else if (sel < w_p.x + w_p.y) {
+						sti      = hair_sample_sin_ti(cs0.z, cs0.w, vv.y, e2v.y, u1, u2);
+						float dp = hair_sample_tlog(u3, ts.x, tk.x);
+						phi      = PI - dp;
+						pa       = PI - abs(dp);
+					}
+					else {
+						sti = hair_sample_sin_ti(cs2.x, cs2.y, vv.z, e2v.z, u1, u2);
+						phi = hair_sample_tlog(u3, ts.y, tk.y);
+						pa  = abs(phi);
+					}
+					float  cti = sqrt(max(1.0 - sti * sti, 0.000001));
+					float3 nd  = hair_t * sti + (ur * cos(phi) + vr * sin(phi)) * cti;
+					float4 he  = hair_eval_ang(a_r, a_tt, a_tr, w_p, iv, mn, its, tn, cs0, cs2, sti, cti, pa);
+					if (he.w <= 0.000001) {
+						i = DEPTH;
+						continue;
+					}
+					throughput *= he.xyz / he.w;
+#ifdef _ROULETTE
+					scatters += 1;
+					if (scatters >= rr_start + 2) {
+						float rr = roulette(throughput, warp_rr_u(px, sample_index, i + 1, frame));
+						if (rr == 0.0) {
+							i = DEPTH;
+							continue;
+						}
+						throughput *= rr;
+					}
+#endif
+					ro = hit + ng * 0.0004;
+					if (dot(nd, ng) < 0.0) {
+						ro = hit + nd * hair_diam;
+					}
+					rd       = nd;
+					bsdf_pdf = he.w;
+					i += 1;
+					continue;
+				}
+			}
+#endif
+
+			if (normal_map && (size1.x > uint(1) || abs(tex1.r - 0.5) > 0.01 || abs(tex1.g - 0.5) > 0.01)) {
+				float3 n_rgb = tex1.rgb;
+#ifdef _SUBSURFACE
+				if (medium_surface) {
+					n_rgb = sample_geom_tex1_rgb(g, ftc, size1);
+				}
+#endif
+				tangent_basis uv_basis = create_uv_basis_edges(obj_to_world * e1, obj_to_world * e2, uv0, uv1, uv2, n);
+				float3        uv_t     = uv_basis.tangent;
+				float3        uv_b     = uv_basis.binormal;
+				if (back_face) {
+					uv_b = -uv_b;
+				}
+				float3 tn = normalize(n_rgb * 2.0 - 1.0);
+				n         = normalize(uv_t * tn.x - uv_b * tn.y + n * tn.z);
+				if (dot(n, ng) < 0.0001) {
+					n = normalize(n + ng * (0.0001 - dot(n, ng)));
+				}
+			}
+
+#ifdef _SUBSURFACE
+			if (medium_surface) {
+				special_primary = true;
+				float foam_a = medium_foam_alpha(tex2);
+				bool  as_foam = foam_a > 0.001 && hash_unorm(pixel_hash(px, sample_index, dim_base + 911)) < foam_a;
+				if (as_foam) {
+					tex2 = float4(1.0, clamp(tex2.g, 0.04, 0.90), 0.0, 0.0);
+				}
+				else {
+					float ior = 1.0 + tex2.b;
+					if (ior <= 1.001 && tex2.r > 0.96) {
+						if (lead == i) {
+							lead += 1;
+						}
+						ro = hit + rd * 0.00004;
+						i += 1;
+						continue;
+					}
+					bool   entering = !back_face;
+					bool   crosses  = true;
+					float3 sdir     = rd;
+					if (ior > 1.001) {
+						float3 mwo = -rd;
+						float  nv  = dot(n, mwo);
+						if (nv < 0.001) {
+							n = normalize(n + mwo * (0.001 - nv));
+							if (dot(n, ng) < 0.001) {
+								n = normalize(n + ng * (0.001 - dot(n, ng)));
+							}
+						}
+						tangent_basis mbasis  = create_basis(n);
+						float         malpha  = max(tex2.g * tex2.g, 0.001);
+						float3        v_local = float3(dot(mwo, mbasis.tangent), dot(mwo, mbasis.binormal), max(dot(mwo, n), 0.001));
+						float3        h_local = sample_ggx_vndf(v_local, malpha, rnd(px, sample_index, dim_base + DIM_DIR, cache, frame),
+						                                        rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame));
+						float3        h       = normalize(mbasis.tangent * h_local.x + mbasis.binormal * h_local.y + n * h_local.z);
+						float         eta     = 1.0 / ior;
+						if (!entering) {
+							eta = ior;
+						}
+						float  cos_i = max(dot(mwo, h), 0.0);
+						float3 t     = refract_dir(rd, h, eta);
+						if (rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame) < fresnel_dielectric(cos_i, eta) || dot(t, t) == 0.0) {
+							sdir    = reflect(rd, h);
+							crosses = false;
+							float sg = dot(sdir, ng);
+							if (sg <= 0.0) {
+								sdir = normalize(sdir + ng * (0.005 - sg));
+							}
+						}
+						else {
+							sdir = normalize(t);
+							if (dot(sdir, ng) >= 0.0) {
+								sdir = rd;
+							}
+						}
+					}
+					if (crosses) {
+						if (entering) {
+							medium_depth   += 1;
+							float w_occ     = lerp(tex2.r, 0.96, foam_a);
+							medium_sigma    = (1.0 - w_occ) * (1.0 - w_occ) * 16.0;
+							medium_log2_col = log(max(texcolor, float3(0.001, 0.001, 0.001))) * 1.44269504;
+							bsdf_pdf        = -1.0;
+						}
+						else if (medium_depth > 0) {
+							medium_depth -= 1;
+						}
+						else {
+							bsdf_pdf = -1.0;
+						}
+					}
+					else {
+						bsdf_pdf = -1.0;
+					}
+					rd = sdir;
+					ro = offset_ray(hit, ng, sdir);
+					i += 1;
+					continue;
+				}
+			}
+#endif
+#ifdef _GRAINS
 		}
 
-#ifdef _GRAINS
 		if (grain_shade) {
 			hit      = gh.pos;
 			n        = gh.nor;
 			ng       = gh.nor;
 			texcolor = grain_color(grain_base, gh.id);
-			// Rounded, partly polished grains: some glint, most stay matte
-			float u = hash_unorm(hash_u32(gh.id + uint(14)));
-			tex2    = float4(1.0, saturate(grain_rough * (0.45 + 0.5 * u)), grain_metal, 0.0);
+			float u  = hash_unorm(hash_u32(gh.id + uint(14)));
+			tex2     = float4(1.0, saturate(grain_rough * (0.45 + 0.5 * u)), grain_metal, 0.0);
 		}
 #endif
 
 #ifdef _TRANSLUCENCY
-		if (tex0.a < 1.0 && rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame) > tex0.a) {
-			tangent_basis sbasis = create_basis(rd);
-			float3        sdir   = cos_weighted_direction(sbasis.tangent, sbasis.binormal, rd, rnd(px, sample_index, dim_base + DIM_DIR, cache, frame),
-			                                              rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame));
-			rd                   = normalize(lerp(rd, sdir, tex2.g * tex2.g * 0.5));
-			ro                   = offset_ray(hit, ng, rd);
-			bsdf_pdf             = -1.0; // Shadow rays stop at translucent surfaces, only this path reaches the light
-			continue;
+		if (trans_mask != uint(0) && tex0.a < 1.0) {
+			special_primary = true;
+			if (rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame) > tex0.a) {
+				if (!back_face) {
+					translucent_depth += 1;
+				}
+				else if (translucent_depth > 0) {
+					translucent_depth -= 1;
+				}
+				tangent_basis sbasis = create_basis(rd);
+				float3        sdir   = cos_weighted_direction(sbasis.tangent, sbasis.binormal, rd, rnd(px, sample_index, dim_base + DIM_DIR, cache, frame),
+				                                              rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame));
+				rd                   = normalize(lerp(rd, sdir, tex2.g * tex2.g * 0.5));
+				ro                   = offset_ray(hit, ng, rd);
+				bsdf_pdf             = -1.0;
+				i += 1;
+				continue;
+			}
 		}
 #endif
 
-		if (normal_map && (size1.x > uint(1) || abs(tex1.r - 0.5) > 0.01 || abs(tex1.g - 0.5) > 0.01)) {
-			tangent_basis uv_basis = create_uv_basis_edges(e1, e2, uv0, uv1, uv2, n_object);
-			float3        uv_t     = obj_to_world * uv_basis.tangent;
-			float3        uv_b     = obj_to_world * uv_basis.binormal;
-			uv_t                   = normalize(uv_t - n * dot(n, uv_t));
-			uv_b                   = normalize(uv_b - n * dot(n, uv_b) - uv_t * dot(uv_t, uv_b));
-			if (back_face) {
-				uv_b = -uv_b;
-			}
-
-			float3 tn = normalize(tex1.rgb * 2.0 - 1.0);
-			n         = normalize(uv_t * tn.x - uv_b * tn.y + n * tn.z);
-
-			if (dot(n, ng) < 0.0001) {
-				n = normalize(n + ng * (0.0001 - dot(n, ng)));
-			}
-		}
-
-		float3 wo    = -rd;
-		float  ndotv = dot(n, wo);
+		ndotv = dot(n, wo);
 		if (ndotv < 0.001) {
 			if (i > lead) {
-				break;
+				i = DEPTH;
+				continue;
 			}
 			n           = normalize(n + wo * (0.001 - ndotv));
 			float ndotg = dot(n, ng);
@@ -1829,9 +2963,24 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 			ndotv = max(dot(n, wo), 0.001);
 		}
 
-		float3 albedo         = surface_albedo(texcolor, tex2.b);
-		float3 f0             = surface_specular(texcolor, tex2.b);
-		float  roughness      = tex2.g;
+		roughness = tex2.g;
+		metalness = tex2.b;
+#ifdef _GRAINS
+		bool can_cache = !grain_shade;
+#else
+		bool can_cache = true;
+#endif
+		if (split > 1 && sub == 0 && i == 0 && lead == 0 && can_cache && !special_primary && !has_volumes && !has_fog) {
+			p_hit   = hit;
+			p_n     = pack_oct(n);
+			p_ng    = pack_oct(ng);
+			p_mat   = pack_u8x4(tex0.r, tex0.g, tex0.b, roughness);
+			p_metal = metalness;
+		}
+			}
+
+		float3 albedo         = surface_albedo(texcolor, metalness);
+		float3 f0             = surface_specular(texcolor, metalness);
 		float3 spec_weight    = spec_directional_albedo(f0, ndotv, roughness);
 		float3 diffuse_weight = albedo * (1.0 - spec_weight);
 
@@ -1848,50 +2997,78 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 			env_sample light     = sample_env_rng(px, sample_index, dim_base + DIM_LIGHT, cache, frame, env_angle);
 			float3     wl        = light.dir;
 			float      pdf_light = light.pdf;
-			if (pdf_light > 0.0 && dot(wl, ng) > 0.0) {
+			if (pdf_light > 0.0 && dot(wl, ng) > 0.0 && dot(wl, n) > 0.0) {
 				float4 eval  = bsdf_eval(wl, n, wo, ndotv, diffuse_weight, f0, alpha2, lambda_v, specular_chance);
 				float3 f_cos = eval.xyz;
 				if (max(max(f_cos.r, f_cos.g), f_cos.b) > 0.0) {
-					float3 shadow_origin = offset_ray(hit, ng, wl);
-					bool   blocked       = false;
-#ifdef _GRAINS
-					if (grain_shade) {
-						// Through the grains up to what the ray meets, past the sand mesh when leaving it
-						ray sr;
-						sr.origin    = shadow_origin;
-						sr.direction = wl;
-						sr.min       = 0.0001;
-						sr.max       = 100.0;
-						ray_query sq;
-						ray_query_trace(sq, scene, sr);
-						float t_limit = sr.max;
-						if (ray_query_hit(sq)) {
-							t_limit = ray_query_distance(sq);
-						}
-						grain_hit sh = trace_grains(shadow_origin, wl, grain_p0, grain_n, true, t_limit);
-						blocked      = sh.state != 2;
-						if (!blocked && ray_query_hit(sq)) {
-							blocked = !grain_geometry(ray_query_geometry(sq)) ||
-							          !leaving_mesh(ray_query_vertex(sq, 0), ray_query_vertex(sq, 1), ray_query_vertex(sq, 2),
-							                        ray_query_barycentrics(sq), ray_query_object_to_world(sq), wl);
-							shadow_origin = shadow_origin + wl * (t_limit + 0.0001);
-						}
-					}
+					float3 contrib = throughput * f_cos * env_radiance_uv(light.uv, env_str) * (mis_weight(pdf_light, eval.w) / pdf_light);
+#ifdef _ROULETTE
+					int sh_depth = scatters;
+#else
+					int sh_depth = i;
 #endif
-					if (!blocked && !occluded(shadow_origin, wl)) {
-						float3 env_col = env_radiance_uv(light.uv, env_str);
-						float3 contrib = throughput * f_cos * env_col * (mis_weight(pdf_light, eval.w) / pdf_light);
-#ifdef _VOLUMES
-						if (has_volumes) {
-							contrib *= gas_transmittance(shadow_origin, wl, px, sample_index, dim_base + 3301, has_volumes, has_fog);
+					float sh_s = shadow_rr_scale(contrib, sh_depth, warp_rr_u(px, sample_index, i + 17, frame));
+					if (sh_s > 0.0) {
+						contrib *= sh_s;
+						float3 shadow_origin = offset_ray(hit, ng, wl);
+						bool   blocked       = false;
+#ifdef _GRAINS
+						if (grain_shade) {
+							// Through the grains up to what the ray meets, past the sand mesh when leaving it
+							ray sr;
+							sr.origin    = shadow_origin;
+							sr.direction = wl;
+							sr.min       = 0.0001;
+							sr.max       = 100.0;
+							ray_query sq;
+							ray_query_trace(sq, scene, sr);
+							float t_limit = sr.max;
+							if (ray_query_hit(sq)) {
+								t_limit = ray_query_distance(sq);
+							}
+							grain_hit sh = trace_grains(shadow_origin, wl, grain_p0, grain_n, true, t_limit);
+							blocked      = sh.state != 2;
+							if (!blocked && ray_query_hit(sq)) {
+								blocked = !grain_geometry(ray_query_geometry(sq)) ||
+								          !leaving_mesh(ray_query_vertex(sq, 0), ray_query_vertex(sq, 1), ray_query_vertex(sq, 2),
+								                        ray_query_barycentrics(sq), ray_query_object_to_world(sq), wl);
+								shadow_origin = shadow_origin + wl * (t_limit + 0.0001);
+							}
 						}
+#endif
+						if (!blocked) {
+							float3 med_tr = float3(1.0, 1.0, 1.0);
+							bool   vis    = true;
+#ifdef _SUBSURFACE
+							if (medium_mask != uint(0) && (medium_depth > 0 || lead > 0)) {
+								bool do_caustics = true;
+#ifdef _ROULETTE
+								do_caustics = scatters == 0;
+#endif
+								med_tr = medium_light_transmission(shadow_origin, wl, medium_log2_col, medium_sigma, uv_scale, medium_depth > 0, medium_mask, do_caustics);
+								vis    = max(max(med_tr.r, med_tr.g), med_tr.b) > 0.0001;
+							}
+							else {
+								vis = !occluded(shadow_origin, wl);
+							}
+#else
+							vis = !occluded(shadow_origin, wl);
+#endif
+							if (vis) {
+								contrib *= med_tr;
+#ifdef _VOLUMES
+								if (has_volumes) {
+									contrib *= gas_transmittance(shadow_origin, wl, px, sample_index, dim_base + 3301, has_volumes, has_fog);
+								}
 #endif
 #ifdef _FOG
-						if (!has_volumes && has_fog) {
-							contrib *= exp(-fog_optical_depth(shadow_origin, wl, FOG_MAX_DIST));
-						}
+								if (!has_volumes && has_fog) {
+									contrib *= exp(-fog_optical_depth(shadow_origin, wl, FOG_MAX_DIST));
+								}
 #endif
-						accum += clamp(contrib, 0.0, 8.0);
+								accum += clamp(contrib, 0.0, 8.0);
+							}
+						}
 					}
 				}
 			}
@@ -1903,24 +3080,22 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 		if (grain_shade) {
 			grain_bounces += 1;
 			if (grain_bounces >= GRAIN_BOUNCES) {
-				break;
+				i = DEPTH;
+				continue;
 			}
 		}
 #endif
 
 		if (i + 1 >= DEPTH) {
-			break;
+			i = DEPTH;
+			continue;
 		}
 
 		tangent_basis nbasis   = create_basis(n);
 		float3        tangent  = nbasis.tangent;
 		float3        binormal = nbasis.binormal;
 
-#ifdef _TRANSLUCENCY
 		float f = rnd(px, sample_index, dim_base + DIM_SELECT2, cache, frame);
-#else
-		float f = rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame);
-#endif
 		float u1 = rnd(px, sample_index, dim_base + DIM_DIR, cache, frame);
 		float u2 = rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame);
 
@@ -1931,7 +3106,8 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 			float3 h_local = sample_ggx_vndf(v_local, alpha, u1, u2);
 			float3 l_local = reflect(-v_local, h_local);
 			if (l_local.z <= 0.0) {
-				break;
+				i = DEPTH;
+				continue;
 			}
 			rd         = tangent * l_local.x + binormal * l_local.y + n * l_local.z;
 			next_ndoth = max(h_local.z, 0.0);
@@ -1950,33 +3126,52 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 		}
 
 		if (dot(rd, ng) <= 0.0) {
-			break;
+			i = DEPTH;
+			continue;
 		}
 		if (max(max(throughput.r, throughput.g), throughput.b) <= 0.0) {
-			break;
+			i = DEPTH;
+			continue;
 		}
-
-#ifndef _FULL
-#ifdef _ENV_SAMPLING
-		if (i == 1) {
-			float p_rr = clamp(max(max(throughput.r, throughput.g), throughput.b), 0.1, 0.95);
-			if (p_rr < 0.95) {
-				float u_rr = hash_unorm(pixel_hash(px, sample_index, dim_base + 577));
-				if (u_rr > p_rr) {
-					break;
-				}
-				throughput *= (1.0 / p_rr);
-			}
-		}
-#endif
-#endif
 
 #ifdef _ROULETTE
 		scatters += 1;
-		if (scatters >= rr_start) {
-			float rr = roulette(throughput, rnd(px, sample_index, dim_base + DIM_PER_BOUNCE + DIM_RR, cache, frame));
+		if (scatters == 1) {
+			float p_rr1 = clamp(sqrt(max(max(throughput.r, throughput.g), throughput.b)), 0.25, 1.0);
+			if (p_rr1 < 1.0) {
+				float u_rr1;
+#ifdef _SUBSURFACE
+				if (medium_depth > 0) {
+					u_rr1 = warp_rr_u(px, sample_index, i + 577, frame);
+				}
+				else {
+					u_rr1 = rnd(px, sample_index, dim_base + DIM_RR, cache, frame);
+				}
+#else
+				u_rr1 = rnd(px, sample_index, dim_base + DIM_RR, cache, frame);
+#endif
+				if (u_rr1 > p_rr1) {
+					i = DEPTH;
+					continue;
+				}
+				throughput *= (1.0 / p_rr1);
+			}
+		}
+		else if (scatters >= rr_start) {
+			float u_rr = warp_rr_u(px, sample_index, i + 1, frame);
+			if (scatters == rr_start) {
+#ifdef _SUBSURFACE
+				if (medium_depth == 0) {
+					u_rr = rnd(px, sample_index, dim_base + DIM_PER_BOUNCE + DIM_RR, cache, frame);
+				}
+#else
+				u_rr = rnd(px, sample_index, dim_base + DIM_PER_BOUNCE + DIM_RR, cache, frame);
+#endif
+			}
+			float rr = roulette(throughput, u_rr);
 			if (rr == 0.0) {
-				break;
+				i = DEPTH;
+				continue;
 			}
 			throughput *= rr;
 		}
@@ -1987,124 +3182,12 @@ float3 trace_path(uint2 px, int sample_index, sampler_cache cache, int frame, fl
 #ifdef _ENV_SAMPLING
 		bsdf_pdf = bsdf_pdf_from_ndoth(next_ndoth, next_ndotl, ndotv, alpha2, lambda_v, specular_chance);
 #endif
+		i += 1;
 	}
 	return accum;
 }
-
-float3 shade_primary_subpaths(surface_frame sf, uint2 px, int base_sub_index, int count, sampler_cache cache, int frame,
-                              float env_str, float env_angle, float uv_scale, bool hide_env, bool use_env, bool has_volumes, bool has_fog, bool has_matid) {
-	float3 accum    = float3(0.0, 0.0, 0.0);
-	float3 p_origin = sf.hit + sf.ng * 0.0001;
-	float3 v_local  = float3(dot(sf.wo, sf.tangent), dot(sf.wo, sf.binormal), sf.ndotv);
-	float  inv_spec = 1.0 / sf.specular_chance;
-#ifdef _TRANSLUCENCY
-	float3 diff_thru = sf.weight * (sf.diffuse_weight / (1.0 - sf.specular_chance));
-#else
-	float3 diff_thru = sf.diffuse_weight / (1.0 - sf.specular_chance);
 #endif
 
-	for (int sub = 0; sub < count; sub += 1) {
-		int sample_index = base_sub_index + sub;
-		int dim_base     = DIM_BOUNCE;
-#ifdef _ENV_SAMPLING
-		if (use_env) {
-			env_sample light     = sample_env_rng(px, sample_index, dim_base + DIM_LIGHT, cache, frame, env_angle);
-			float3     wl        = light.dir;
-			float      pdf_light = light.pdf;
-			if (pdf_light > 0.0 && dot(wl, sf.ng) > 0.0) {
-				float4 eval  = bsdf_eval(wl, sf.n, sf.wo, sf.ndotv, sf.diffuse_weight, sf.f0, sf.alpha2, sf.lambda_v, sf.specular_chance);
-				float3 f_cos = eval.xyz;
-				if (max(max(f_cos.r, f_cos.g), f_cos.b) > 0.0) {
-					if (!occluded(p_origin, wl)) {
-						float3 env_col = env_radiance_uv(light.uv, env_str);
-#ifdef _TRANSLUCENCY
-						accum += clamp(sf.weight * f_cos * env_col * (mis_weight(pdf_light, eval.w) / pdf_light), 0.0, 8.0);
-#else
-						accum += clamp(f_cos * env_col * (mis_weight(pdf_light, eval.w) / pdf_light), 0.0, 8.0);
-#endif
-					}
-				}
-			}
-		}
-#endif
-		if (1 >= DEPTH) {
-			continue;
-		}
-#ifdef _TRANSLUCENCY
-		float f = rnd(px, sample_index, dim_base + DIM_SELECT2, cache, frame);
-#else
-		float f = rnd(px, sample_index, dim_base + DIM_SELECT, cache, frame);
-#endif
-		float  u1         = rnd(px, sample_index, dim_base + DIM_DIR, cache, frame);
-		float  u2         = rnd(px, sample_index, dim_base + DIM_DIR + 1, cache, frame);
-		float3 rd;
-		float3 throughput;
-		float  next_ndoth;
-		float  next_ndotl;
-		if (f < sf.specular_chance) {
-			float3 h_local = sample_ggx_vndf(v_local, sf.alpha, u1, u2);
-			float3 l_local = reflect(-v_local, h_local);
-			if (l_local.z <= 0.0) {
-				continue;
-			}
-			rd               = sf.tangent * l_local.x + sf.binormal * l_local.y + sf.n * l_local.z;
-			next_ndoth       = max(h_local.z, 0.0);
-			next_ndotl       = l_local.z;
-			float lambda_l   = smith_lambda(l_local.z, sf.alpha2);
-			float g2_over_g1 = (1.0 + sf.lambda_v) / (1.0 + sf.lambda_v + lambda_l);
-#ifdef _TRANSLUCENCY
-			throughput       = sf.weight * f_schlick(sf.f0, max(dot(v_local, h_local), 0.0)) * (g2_over_g1 * inv_spec);
-#else
-			throughput       = f_schlick(sf.f0, max(dot(v_local, h_local), 0.0)) * (g2_over_g1 * inv_spec);
-#endif
-		}
-		else {
-			rd         = cos_weighted_direction(sf.tangent, sf.binormal, sf.n, u1, u2);
-			next_ndotl = sqrt(max(0.0, 1.0 - u1));
-			float3 h   = normalize(sf.wo + rd);
-			next_ndoth = max(dot(sf.n, h), 0.0);
-			throughput = diff_thru;
-		}
-		if (dot(rd, sf.ng) <= 0.0) {
-			continue;
-		}
-		float max_thru = max(max(throughput.r, throughput.g), throughput.b);
-		if (max_thru <= 0.0) {
-			continue;
-		}
-#ifdef _FULL
-		// Unbiased Sobol-stratified bounce-0 Russian roulette (keeps full 64 spp direct light)
-		float p_rr0 = clamp(sqrt(max_thru), 0.25, 1.0);
-		if (p_rr0 < 1.0) {
-			float u_rr0 = rnd(px, sample_index, dim_base + DIM_RR, cache, frame);
-			if (u_rr0 > p_rr0) {
-				continue;
-			}
-			throughput *= (1.0 / p_rr0);
-		}
-#else
-		// Diffuse-only Sobol-stratified bounce-0 RR (keeps Frame 1 glossy reflections untouched)
-		if (f >= sf.specular_chance) {
-			float p_rr0 = clamp(sqrt(max_thru), 0.3, 1.0);
-			if (p_rr0 < 1.0) {
-				float u_rr0 = rnd(px, sample_index, 15, cache, frame);
-				if (u_rr0 > p_rr0) {
-					continue;
-				}
-				throughput *= (1.0 / p_rr0);
-			}
-		}
-#endif
-#ifdef _ENV_SAMPLING
-		float bpdf = bsdf_pdf_from_ndoth(next_ndoth, next_ndotl, sf.ndotv, sf.alpha2, sf.lambda_v, sf.specular_chance);
-#else
-		float bpdf = -1.0;
-#endif
-		accum += trace_path(px, sample_index, cache, frame, p_origin, rd, throughput, bpdf, 1, 1,
-		                    env_str, env_angle, uv_scale, hide_env, use_env, has_volumes, has_fog, has_matid);
-	}
-	return accum;
-}
 
 #[compute, threads(8, 8, 1)]
 void raytrace() {
@@ -2132,64 +3215,29 @@ void raytrace() {
 		return;
 	}
 
-	int           frame     = int(constant_buffer.eye.w);
-	float3        eye_pos   = constant_buffer.eye.xyz;
-	float2        inv_dim_2 = float2(2.0, 2.0) / float2(dim);
-	float         env_str   = abs(constant_buffer.params0.x);
-	float         env_angle = constant_buffer.params0.y;
-	float         uv_scale  = constant_buffer.params0.z;
-	bool          hide_env  = constant_buffer.params0.x < 0.0;
-#ifdef _ENV_SAMPLING
-	bool          use_env   = env_sampling();
-#else
-	bool          use_env   = false;
-#endif
-#ifdef _VOLUMES
-	bool          has_volumes = constant_buffer.params1.y > 0.0;
-#else
-	bool          has_volumes = false;
-#endif
-#ifdef _FOG
-	bool          has_fog = constant_buffer.params2.w > 0.0;
-#else
-	bool          has_fog = false;
-#endif
-#ifdef _FULL
-	bool          has_matid = ((uint(constant_buffer.params1.z) >> uint(20)) & uint(1)) != uint(0);
-#else
-	bool          has_matid = false;
-#endif
+	int           frame = int(constant_buffer.eye.w);
 	sampler_cache cache = init_sampler(px, frame);
 
-#ifndef _FULL
-#ifdef _FAST
-	int samples      = SAMPLES;
-	int prev_samples = frame * SAMPLES;
-	if (SAMPLES > 4) {
-		int first_samples = 4;
+	int total_samples = SAMPLES;
+	int base_sample   = frame * SAMPLES;
+#ifdef _FULL
+#ifdef _VOLUMES
+	// Interactive first-frame sample budget for volumes (timeline playback & camera motion); frame > 0 accumulates at full SAMPLES
+	if (SAMPLES > 8 && constant_buffer.params1.y > 0.0) {
+		int first_samples = 8;
 		if (frame == 0) {
-			samples      = first_samples;
-			prev_samples = 0;
+			total_samples = first_samples;
+			base_sample   = 0;
 		}
 		else {
-			prev_samples = first_samples + (frame - 1) * SAMPLES;
+			base_sample = first_samples + (frame - 1) * SAMPLES;
 		}
 	}
-	int total_samples = samples;
-	int base_sample   = prev_samples;
-#else
-	int total_samples = SAMPLES;
-	int base_sample   = frame * SAMPLES;
 #endif
-#else
-	int total_samples = SAMPLES;
-	int base_sample   = frame * SAMPLES;
 #endif
 
-	// Path-splitting at primary hit amortizes primary geometry/material texture reads
-	// across multiple independent NEE + indirect sub-paths while keeping 8x primary AA/frame
+	// Path-splitting at primary hit amortizes primary ray + texture reads across subpaths
 	int split = 1;
-#ifdef _FULL
 	if (total_samples >= 64) {
 		split = 8;
 	}
@@ -2199,28 +3247,19 @@ void raytrace() {
 	else if (total_samples >= 8) {
 		split = 2;
 	}
-#else
-	if (total_samples >= 32) {
-		split = 4;
-	}
-	else if (total_samples >= 8) {
-		split = 2;
-	}
-#endif
 
 #ifdef _DOF
-	float4 lens = lens_focus();
-	if (lens.w > 0.0) {
+	if (lens_focus().w > 0.0) {
 		split = 1;
 	}
 #endif
 #ifdef _VOLUMES
-	if (has_volumes || constant_buffer.params1.x != 0.0) {
+	if (constant_buffer.params1.y > 0.0 || constant_buffer.params1.x != 0.0) {
 		split = 1;
 	}
 #endif
 #ifdef _FOG
-	if (has_fog) {
+	if (constant_buffer.params2.w > 0.0) {
 		split = 1;
 	}
 #endif
@@ -2230,85 +3269,17 @@ void raytrace() {
 	}
 #endif
 
-	int primary_samples = total_samples / split;
-	int primary_base    = base_sample / split;
-#ifndef _FULL
-#ifdef _FAST
-	if (SAMPLES > 4 && frame > 0) {
-		primary_base = 4 + (frame - 1) * primary_samples;
-	}
-#endif
-#endif
+	int primary_base = base_sample / split;
 
-	float3 accum = float3(0.0, 0.0, 0.0);
-	for (int p = 0; p < primary_samples; p += 1) {
-		int primary_index = primary_base + p;
-#ifdef _DOF
-		ray    cr  = camera_ray(px, dim, primary_index, cache, frame, lens);
-		float3 pro = cr.origin;
-		float3 prd = cr.direction;
-#else
-		// AA
-		float2 xy  = float2(px);
-		xy.x += rnd(px, primary_index, 0, cache, frame);
-		xy.y += rnd(px, primary_index, 1, cache, frame);
-		float3 pro = eye_pos;
-		float3 prd = camera_ray_direction(xy * inv_dim_2 - 1.0, eye_pos);
-#endif
-#ifdef _FULL
-		if (split == 1) {
-			accum += trace_path(px, base_sample + p, cache, frame, pro, prd, float3(1.0, 1.0, 1.0), -1.0, 0, 0,
-			                    env_str, env_angle, uv_scale, hide_env, use_env, has_volumes, has_fog, has_matid);
-			continue;
-		}
-#endif
-		surface_frame sf = eval_primary_hit(pro, prd, uv_scale, env_str, env_angle, hide_env);
-		if (sf.kind == 0) {
-			accum += clamp(sf.emission, 0.0, 8.0) * float(split);
-			continue;
-		}
-		if (sf.kind == 2) {
-			accum += sf.emission * float(split);
-			continue;
-		}
-		if (sf.kind == 3) {
-			for (int sub = 0; sub < split; sub += 1) {
-				accum += trace_path(px, base_sample + p * split + sub, cache, frame, pro, prd, float3(1.0, 1.0, 1.0), -1.0, 0, 0,
-				                    env_str, env_angle, uv_scale, hide_env, use_env, has_volumes, has_fog, has_matid);
-			}
-			continue;
-		}
-		accum += shade_primary_subpaths(sf, px, base_sample + p * split, split, cache, frame,
-		                                env_str, env_angle, uv_scale, hide_env, use_env, has_volumes, has_fog, has_matid);
-	}
+	float3 accum = trace_samples(px, dim, base_sample, total_samples, primary_base, split, cache, frame);
 
-#ifndef _FULL
-#ifdef _FAST
-	accum        = accum / float(samples);
+	accum        = accum / float(total_samples);
 	float3 color = accum;
 	if (frame > 0) {
 		float4 target = render_target[px];
-		float  a      = float(samples) / float(prev_samples + samples);
+		float  a      = float(total_samples) / float(base_sample + total_samples);
 		color         = lerp(target.xyz, accum, a);
 	}
-#else
-	accum        = accum / float(SAMPLES);
-	float3 color = accum;
-	if (frame > 0) {
-		float4 target = render_target[px];
-		float  a      = 1.0 / (constant_buffer.eye.w + 1.0);
-		color         = lerp(target.xyz, accum, a);
-	}
-#endif
-#else
-	accum        = accum / float(SAMPLES);
-	float3 color = accum;
-	if (frame > 0) {
-		float4 target = render_target[px];
-		float  a      = 1.0 / (constant_buffer.eye.w + 1.0);
-		color         = lerp(target.xyz, accum, a);
-	}
-#endif
 
 	render_target[px] = float4(color, 1.0);
 }

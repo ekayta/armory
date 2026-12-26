@@ -103,7 +103,7 @@ static void search_files_in(project_t *project, char *current) {
 			continue;
 		}
 		char *dir = path_join(current, d);
-		if (!fs_isdir(dir)) {
+		if (!fs_isdir(dir) || fs_islink(dir)) {
 			continue;
 		}
 		search_files_in(project, dir);
@@ -114,20 +114,30 @@ void project_search_files(project_t *project) {
 	for (int i = 0; i < project->subprojects->length; ++i) {
 		project_search_files(project->subprojects->buffer[i]);
 	}
+	any_array_t *searched = list_create();
+	any_array_push(searched, path_resolve(project->basedir));
 	search_files_in(project, project->basedir);
 	for (int i = 0; i < project->includes->length; ++i) {
 		char *include = project->includes->buffer[i];
 		if (path_isabs(include) && strstr(include, "**") != NULL) {
-			int star = str_index_of(include, "**");
-			int end  = str_last_index_of(path_slashes(js_substring(include, 0, star)), "/");
-			search_files_in(project, js_substring(include, 0, end));
+			int   star = str_index_of(include, "**");
+			int   end  = str_last_index_of(path_slashes(js_substring(include, 0, star)), "/");
+			char *root = path_resolve(js_substring(include, 0, end));
+			if (!list_contains(searched, root)) {
+				any_array_push(searched, root);
+				search_files_in(project, root);
+			}
 		}
 		if (starts_with(include, "../")) {
 			char *start = "../";
-			while (starts_with(include, start)) {
+			while (starts_with(include, string("%s../", start))) {
 				start = string("%s../", start);
 			}
-			search_files_in(project, path_resolve(project->basedir, start));
+			char *root = path_resolve(project->basedir, start);
+			if (!list_contains(searched, root)) {
+				any_array_push(searched, root);
+				search_files_in(project, root);
+			}
 		}
 	}
 }
@@ -768,7 +778,7 @@ static char *shader_type(void) {
 	return "wgsl";
 }
 
-static void compile_shader(char *file, char *name, char *defines, char *to_dir, char *temp) {
+static void compile_shader(char *file, char *name, char *defines, char *to_dir, char *temp, bool is_editor) {
 	char *type = shader_type();
 	char *to   = path_join(to_dir, string("%s.%s", name, type));
 	if (!fs_exists(file)) {
@@ -805,12 +815,16 @@ static void compile_shader(char *file, char *name, char *defines, char *to_dir, 
 	for (char *t = d != NULL ? strtok(d, " ") : NULL; t != NULL && names_count < 64; t = strtok(NULL, " ")) {
 		names[names_count++] = t;
 	}
+	if (is_editor && names_count < 64) {
+		names[names_count++] = "IS_EDITOR";
+	}
 	ashader(type, file, to, names, names_count);
 }
 
 static any_array_t *export_shaders(project_t *project, char *to_dir, char *temp) {
-	any_array_t *shaders = list_create();
-	char        *type    = shader_type();
+	any_array_t *shaders   = list_create();
+	char        *type      = shader_type();
+	bool         is_editor = list_contains(project->defines, "IS_EDITOR");
 	for (int i = 0; i < project->shader_matchers->length; ++i) {
 		matcher_t   *m     = project->shader_matchers->buffer[i];
 		bool         alone = m->destination != NULL; // add_shader
@@ -829,7 +843,7 @@ static any_array_t *export_shaders(project_t *project, char *to_dir, char *temp)
 			char *file = files->buffer[j];
 			char *name = alone ? m->destination : path_basename_noext(file);
 			printf("Compiling shader %d of %d (%s).\n", j + 1, (int)files->length, alone ? string("%s as %s", path_basename(file), name) : path_basename(file));
-			compile_shader(file, name, m->defines, to_dir, temp);
+			compile_shader(file, name, m->defines, to_dir, temp, is_editor);
 			compiled_shader_t *shader  = calloc(1, sizeof(compiled_shader_t));
 			char              *base    = path_resolve("build", "temp", name);
 			char              *compute = path_join(to_dir, string("%s.%s", name, type));

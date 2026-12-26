@@ -728,13 +728,14 @@ variable find_local_var(block *b, name_id name) {
 		return var;
 	}
 
-	for (size_t i = 0; i < b->vars.size; ++i) {
-		if (b->vars.v[i].name == name) {
+	for (size_t i = b->vars.size; i > 0; --i) {
+		local_variable *lv = &b->vars.v[i - 1];
+		if (lv->name == name && lv->variable_id != 0) {
 			debug_context context = {0};
-			check(b->vars.v[i].type.type != NO_TYPE, context, "Local variable does not have a type");
+			check(lv->type.type != NO_TYPE, context, "Local variable does not have a type");
 			variable var;
-			var.index = b->vars.v[i].variable_id;
-			var.type  = b->vars.v[i].type;
+			var.index = lv->variable_id;
+			var.type  = lv->type;
 			var.kind  = VARIABLE_LOCAL;
 			return var;
 		}
@@ -1573,8 +1574,7 @@ static block_ids emit_statement(opcodes *code, block *parent, statement *stateme
 	}
 	case STATEMENT_BLOCK: {
 		for (size_t i = 0; i < statement->block.vars.size; ++i) {
-			variable var                           = allocate_variable(statement->block.vars.v[i].type, VARIABLE_LOCAL);
-			statement->block.vars.v[i].variable_id = var.index;
+			statement->block.vars.v[i].variable_id = 0;
 		}
 
 		uint64_t start_block_id = next_variable_id;
@@ -1618,8 +1618,14 @@ static block_ids emit_statement(opcodes *code, block *parent, statement *stateme
 			init_var = emit_expression(code, parent, statement->local_variable.init);
 		}
 
-		variable local_var                        = find_local_var(parent, statement->local_variable.var.name);
+		variable local_var                        = allocate_variable(statement->local_variable.var.type, VARIABLE_LOCAL);
 		statement->local_variable.var.variable_id = local_var.index;
+		for (size_t i = 0; i < parent->vars.size; ++i) {
+			if (parent->vars.v[i].name == statement->local_variable.var.name && parent->vars.v[i].variable_id == 0) {
+				parent->vars.v[i].variable_id = local_var.index;
+				break;
+			}
+		}
 		o.op_var.var.index                        = statement->local_variable.var.variable_id;
 		debug_context context                     = {0};
 		check(statement->local_variable.var.type.type != NO_TYPE, context, "Local var has no type");
@@ -1674,8 +1680,13 @@ void compile_function_block(opcodes *code, struct statement *block) {
 	}
 	loops_size = 0;
 	for (size_t i = 0; i < block->block.vars.size; ++i) {
-		variable var                       = allocate_variable(block->block.vars.v[i].type, VARIABLE_LOCAL);
-		block->block.vars.v[i].variable_id = var.index;
+		if (i < block->block.params_size) {
+			variable var                       = allocate_variable(block->block.vars.v[i].type, VARIABLE_LOCAL);
+			block->block.vars.v[i].variable_id = var.index;
+		}
+		else {
+			block->block.vars.v[i].variable_id = 0;
+		}
 	}
 	for (size_t i = 0; i < block->block.statements.size; ++i) {
 		emit_statement(code, &block->block, block->block.statements.s[i]);
@@ -2566,7 +2577,7 @@ char *get_name(name_id id) {
 	return &names[id];
 }
 
-static statement statements_buffer[4096];
+static statement statements_buffer[8192];
 int              statement_index = 0;
 
 static statement *statement_allocate(void) {
@@ -2594,7 +2605,7 @@ static void statements_add(statements *statements, statement *statement) {
 	statements->size += 1;
 }
 
-static expression experessions_buffer[8192];
+static expression experessions_buffer[16384];
 int               expression_index = 0;
 
 static expression *expression_allocate(void) {
@@ -2682,8 +2693,9 @@ static statement *parse_block(state_t *state, block *parent_block) {
 
 	statement *new_block       = statement_allocate();
 	new_block->kind            = STATEMENT_BLOCK;
-	new_block->block.parent    = parent_block;
-	new_block->block.vars.size = 0;
+	new_block->block.parent      = parent_block;
+	new_block->block.vars.size   = 0;
+	new_block->block.params_size = 0;
 
 	for (;;) {
 		switch (current(state).kind) {
@@ -3047,8 +3059,9 @@ static statement *parse_statement(state_t *state, block *parent_block) {
 
 		statement *outer_block        = statement_allocate();
 		outer_block->kind             = STATEMENT_BLOCK;
-		outer_block->block.parent     = parent_block;
-		outer_block->block.vars.size  = 0;
+		outer_block->block.parent      = parent_block;
+		outer_block->block.vars.size   = 0;
+		outer_block->block.params_size = 0;
 		outer_block->block.statements = outer_block_statements;
 
 		advance_state(state);
@@ -4753,11 +4766,11 @@ type_ref find_local_var_type(block *b, name_id name) {
 		return t;
 	}
 
-	for (size_t i = 0; i < b->vars.size; ++i) {
-		if (b->vars.v[i].name == name) {
+	for (size_t i = b->vars.size; i > 0; --i) {
+		if (b->vars.v[i - 1].name == name) {
 			debug_context context = {0};
-			check(b->vars.v[i].type.type != NO_TYPE, context, "Local var has no type");
-			return b->vars.v[i].type;
+			check(b->vars.v[i - 1].type.type != NO_TYPE, context, "Local var has no type");
+			return b->vars.v[i - 1].type;
 		}
 	}
 
@@ -5545,8 +5558,9 @@ void resolve_types_in_block(statement *parent, statement *block) {
 				convert_to_float(s->local_variable.init, s->local_variable.var.type);
 			}
 
-			block->block.vars.v[block->block.vars.size].name = var_name;
-			block->block.vars.v[block->block.vars.size].type = s->local_variable.var.type;
+			block->block.vars.v[block->block.vars.size].name        = var_name;
+			block->block.vars.v[block->block.vars.size].type        = s->local_variable.var.type;
+			block->block.vars.v[block->block.vars.size].variable_id = 0;
 			++block->block.vars.size;
 			break;
 		}
@@ -5600,6 +5614,7 @@ void resolve_types(void) {
 			continue;
 		}
 
+		f->block->block.params_size = f->parameters_size;
 		for (uint8_t parameter_index = 0; parameter_index < f->parameters_size; ++parameter_index) {
 			f->block->block.vars.v[f->block->block.vars.size].name        = f->parameter_names[parameter_index];
 			f->block->block.vars.v[f->block->block.vars.size].type        = f->parameter_types[parameter_index];
@@ -6258,5 +6273,73 @@ void gpu_create_shaders_from_kong(char *kong, char **vs, char **fs, int *vs_size
 
 #endif
 
+	kong_error_jmp_active = false;
+}
+
+void gpu_create_compute_from_kong(const char *source, char **defines, int defines_count, int raytrace_max_objects, char **out, int *out_size) {
+	*out      = NULL;
+	*out_size = 0;
+
+	char *data = kong_preprocess(source, defines, defines_count);
+	kong_reset();
+
+	kong_error = false;
+#ifdef IRON_WASM
+#define KONG_COMP_CHECK_ERROR()                                     \
+	if (kong_error) {                                               \
+		free(data);                                                 \
+		console_info("Warning: Compute shader compilation failed"); \
+		return;                                                     \
+	}
+#else
+#define KONG_COMP_CHECK_ERROR()
+	if (setjmp(kong_error_jmp) != 0) {
+		kong_error_jmp_active = false;
+		free(data);
+		console_info("Warning: Compute shader compilation failed");
+		return;
+	}
+	kong_error_jmp_active = true;
+#endif
+
+	char  *from   = "";
+	tokens tokens = tokenize(from, data);
+	KONG_COMP_CHECK_ERROR();
+	parse(from, &tokens);
+	KONG_COMP_CHECK_ERROR();
+	resolve_types();
+	KONG_COMP_CHECK_ERROR();
+	allocate_globals();
+	KONG_COMP_CHECK_ERROR();
+	for (function_id i = 0; get_function(i) != NULL; ++i) {
+		compile_function_block(&get_function(i)->code, get_function(i)->block);
+	}
+	KONG_COMP_CHECK_ERROR();
+	analyze();
+	KONG_COMP_CHECK_ERROR();
+
+#if defined(__APPLE__)
+	char *code = metal_export_compute();
+	int   size = code != NULL ? (int)strlen(code) : 0;
+	*out       = code;
+	*out_size  = size;
+#elif defined(IRON_WASM)
+	transform(TRANSFORM_FLAG_ONE_COMPONENT_SWIZZLE);
+	char *code = wgsl_export_compute();
+	int   size = code != NULL ? (int)strlen(code) : 0;
+	*out       = code;
+	*out_size  = size;
+#else
+	transform(TRANSFORM_FLAG_ONE_COMPONENT_SWIZZLE | TRANSFORM_FLAG_BINARY_UNIFY_LENGTH);
+	int   size = 0;
+	char *code = spirv_export_compute(&size, raytrace_max_objects);
+	if (code != NULL && size > 0) {
+		*out = (char *)malloc(size);
+		memcpy(*out, code, size);
+		*out_size = size;
+	}
+#endif
+
+	free(data);
 	kong_error_jmp_active = false;
 }

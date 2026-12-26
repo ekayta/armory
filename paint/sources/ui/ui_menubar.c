@@ -16,9 +16,19 @@ typedef struct update_info {
 	char *version_name;
 } update_info_t;
 
-i32 ui_menubar_category                 = 0;
-int ui_menubar_capture_screenshot_frame = 0;
-i32 ui_menubar_about_line               = 0;
+i32                     ui_menubar_category                 = 0;
+int                     ui_menubar_capture_screenshot_frame = 0;
+i32                     ui_menubar_about_line               = 0;
+static ui_color_state_t ui_menubar_fog_color_state;
+
+static void ui_menubar_fog_color_menu() {
+	g_ui->changed = false;
+	ui_color_wheel(&render_path_raytrace_fog_color, &ui_menubar_fog_color_state, false, -1, 11 * g_theme->ELEMENT_H * UI_SCALE(), true, NULL, NULL);
+	if (g_ui->changed || g_ui->is_typing) {
+		ui_menu_keep_open = true;
+		g_context->ddirty = 2;
+	}
+}
 
 void ui_menubar_init() {
 	ui_menubar_hwnd->layout        = UI_LAYOUT_HORIZONTAL;
@@ -92,7 +102,7 @@ void ui_menubar_draw_category_items_about_box() {
 #endif
 
 	if (ui_icon_button(tr("Contributors"), ICON_LINK, UI_ALIGN_CENTER)) {
-		iron_load_url("https://github.com/armory3d/armorpaint/graphs/contributors");
+		iron_load_url("https://github.com/armory3d/armory/graphs/contributors");
 	}
 	if (ui_icon_button(tr("OK"), ICON_CHECK, UI_ALIGN_CENTER)) {
 		ui_box_hide();
@@ -525,6 +535,8 @@ void ui_menubar_draw_category_items() {
 		}
 	}
 	else if (ui_menubar_category == MENUBAR_CATEGORY_MODE) {
+		g_ui->changed = false;
+
 		i32             mode         = g_context->viewport_mode;
 		bool            mode_changed = false;
 		string_array_t *modes        = base_get_viewport_modes();
@@ -539,6 +551,92 @@ void ui_menubar_draw_category_items() {
 		if (mode_changed) {
 			viewport_mode_t m = ui_menubar_string_to_viewport_mode(modes->buffer[mode]);
 			context_set_viewport_mode(m);
+			ui_menu_keep_open = true;
+		}
+
+		if (gpu_raytrace_supported()) {
+			g_ui->enabled = g_context->viewport_mode == VIEWPORT_MODE_PATH_TRACE;
+			ui_menu_align();
+			string_array_t *pathtrace_mode_items = any_array_create_from_raw_tmp(
+			    (void *[]){
+			        tr("Fast"),
+			        tr("Full"),
+			    },
+			    2);
+			ui_inline_radio((int *)&g_context->pathtrace_mode, pathtrace_mode_items, UI_ALIGN_LEFT);
+			g_ui->enabled = true;
+			if (ui_item_changed()) {
+				render_path_raytrace_ready       = false;
+				render_path_raytrace_init_shader = true;
+				g_context->ddirty                = 2;
+				ui_menu_keep_open                = true;
+			}
+
+			bool full_pathtrace = g_context->viewport_mode == VIEWPORT_MODE_PATH_TRACE && g_context->pathtrace_mode == PATHTRACE_MODE_FULL;
+			g_ui->enabled       = full_pathtrace;
+			ui_menu_align();
+			if (ui_menu_sub_button(tr("Effects")) && full_pathtrace) {
+				ui_menu_sub_begin(3);
+				ui_row(f32_array_create_from_raw_tmp((f32[]){80 / 100.0, 20 / 100.0}, 2));
+				ui_slider(&render_path_raytrace_fog_density, tr("Fog"), 0.0, 1.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
+				if (ui_item_changed()) {
+					g_context->ddirty = 2;
+				}
+				if (ui_swatch(render_path_raytrace_fog_color) == UI_STATE_RELEASED) {
+					ui_menu_draw(&ui_menubar_fog_color_menu, -1, -1);
+				}
+				if (g_ui->is_hovered) {
+					ui_tooltip(tr("Fog Color"));
+				}
+
+				ui_slider(&render_path_raytrace_dof, tr("Depth of Field"), 0.0, 1.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
+				if (ui_item_changed()) {
+					g_context->ddirty = 2;
+				}
+
+				ui_row(f32_array_create_from_raw_tmp((f32[]){12 / 100.0, 44 / 100.0, 44 / 100.0}, 3));
+				ui_check(&render_path_raytrace_focus_lock, "", "");
+				if (ui_item_changed()) {
+					g_context->ddirty = 2;
+				}
+				if (!render_path_raytrace_focus_lock) {
+					render_path_raytrace_focus_pick = true;
+				}
+				if (render_path_raytrace_focus_object != NULL && array_index_of(g_project->_->paint_objects, render_path_raytrace_focus_object) == -1) {
+					render_path_raytrace_focus_object = NULL;
+				}
+				g_ui->enabled = render_path_raytrace_focus_lock && render_path_raytrace_focus_object == NULL;
+				ui_slider(&render_path_raytrace_focus, tr("Focus"), 0.0, 10.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
+				if (ui_item_changed()) {
+					g_context->ddirty = 2;
+				}
+				string_array_t *focus_combo = string_array_create(0);
+				string_array_push(focus_combo, "");
+				i32 focus_idx = 0;
+				for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
+					mesh_object_t *p = g_project->_->paint_objects->buffer[i];
+					string_array_push(focus_combo, p->base->name);
+					if (render_path_raytrace_focus_object == p) {
+						focus_idx = i + 1;
+					}
+				}
+				g_ui->enabled = render_path_raytrace_focus_lock;
+				ui_set_next_id((ui_id_t)&render_path_raytrace_focus_object);
+				ui_combo(&focus_idx, focus_combo, tr("Object"), focus_idx == 0, UI_ALIGN_LEFT, true);
+				bool focus_obj_changed = ui_item_changed();
+				array_free(focus_combo);
+				free(focus_combo);
+				if (focus_obj_changed) {
+					render_path_raytrace_focus_object =
+					    (focus_idx > 0 && focus_idx - 1 < g_project->_->paint_objects->length) ? g_project->_->paint_objects->buffer[focus_idx - 1] : NULL;
+					g_context->ddirty = 2;
+				}
+				ui_menu_sub_end();
+			}
+			g_ui->enabled = true;
+		}
+
+		if (g_ui->changed || g_ui->is_typing) {
 			ui_menu_keep_open = true;
 		}
 	}
@@ -628,23 +726,6 @@ void ui_menubar_draw_category_items() {
 			viewport_update_camera_type(g_context->camera_type);
 		}
 
-		if (g_context->viewport_mode == VIEWPORT_MODE_PATH_TRACE && !config_is_raytrace_fast()) {
-			ui_row(f32_array_create_from_raw_tmp((f32[]){12 / 100.0, 88 / 100.0}, 2));
-			ui_check(&render_path_raytrace_focus_lock, "", "");
-			if (ui_item_changed()) {
-				g_context->ddirty = 2;
-			}
-			if (!render_path_raytrace_focus_lock) {
-				render_path_raytrace_focus_pick = true;
-			}
-			g_ui->enabled = render_path_raytrace_focus_lock;
-			ui_slider(&render_path_raytrace_focus, tr("Focus Distance"), 0.0, 10.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
-			g_ui->enabled = true;
-			if (ui_item_changed()) {
-				g_context->ddirty = 2;
-			}
-		}
-
 		ui_menu_separator();
 		ui_menu_align();
 		ui_menu_label(tr("Pivot"), any_map_get(g_keymap, "view_pivot_center"));
@@ -706,7 +787,11 @@ void ui_menubar_draw_category_items() {
 	}
 	else if (ui_menubar_category == MENUBAR_CATEGORY_HELP) {
 		if (ui_menu_button(tr("Manual"), "", ICON_HELP)) {
+#ifdef IS_EDITOR
+			iron_load_url("https://armory3d.com/manual");
+#else
 			iron_load_url("https://armorpaint.org/manual");
+#endif
 		}
 		if (ui_menu_button(tr("How To"), "", ICON_HELP)) {
 			iron_load_url("https://forums.armorpaint.org/c/how-to");
@@ -715,25 +800,24 @@ void ui_menubar_draw_category_items() {
 			iron_load_url("https://forums.armorpaint.org/c/news");
 		}
 		if (ui_menu_button(tr("Issue Tracker"), "", ICON_LINK)) {
-			iron_load_url("https://github.com/armory3d/armorpaint/issues");
+			iron_load_url("https://github.com/armory3d/armory/issues");
 		}
 		if (ui_menu_button(tr("Report Bug"), "", ICON_LINK)) {
 #if defined(IRON_MACOS) || defined(IRON_IOS) // Limited url length
-			iron_load_url(string("https://github.com/armory3d/armorpaint/issues/new?labels=bug&template=bug_report.md&body=*%s%%20%s-%s,%%20%s", manifest_title,
+			iron_load_url(string("https://github.com/armory3d/armory/issues/new?labels=bug&template=bug_report.md&body=*%s%%20%s-%s,%%20%s", manifest_title,
 			                     manifest_version, config_get_sha(), iron_system_id()));
 #else
-			iron_load_url(string("https://github.com/armory3d/armorpaint/issues/new?labels=bug&template=bug_report.md&body=*%s%%20%s-%s,%%20%s*%%0A%%0A**Issue "
+			iron_load_url(string("https://github.com/armory3d/armory/issues/new?labels=bug&template=bug_report.md&body=*%s%%20%s-%s,%%20%s*%%0A%%0A**Issue "
 			                     "description:**%%0A%%0A**Steps to reproduce:**%%0A%%0A",
 			                     manifest_title, manifest_version, config_get_sha(), iron_system_id()));
 #endif
 		}
 		if (ui_menu_button(tr("Request Feature"), "", ICON_LINK)) {
 #if defined(IRON_MACOS) || defined(IRON_IOS) // Limited url length
-			iron_load_url(
-			    string("https://github.com/armory3d/armorpaint/issues/new?labels=feature%%20request&template=feature_request.md&body=*%s%%20%s-%s,%%20%s",
-				       manifest_title, manifest_version, config_get_sha(), iron_system_id()));
+			iron_load_url(string("https://github.com/armory3d/armory/issues/new?labels=feature%%20request&template=feature_request.md&body=*%s%%20%s-%s,%%20%s",
+			                     manifest_title, manifest_version, config_get_sha(), iron_system_id()));
 #else
-			iron_load_url(string("https://github.com/armory3d/armorpaint/issues/"
+			iron_load_url(string("https://github.com/armory3d/armory/issues/"
 			                     "new?labels=feature%%20request&template=feature_request.md&body=*%s%%20%s-%s,%%20%s*%%0A%%0A**Feature description:**%%0A%%0A",
 			                     manifest_title, manifest_version, config_get_sha(), iron_system_id()));
 #endif

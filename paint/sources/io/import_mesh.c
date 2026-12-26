@@ -193,6 +193,8 @@ void import_mesh_finish_import(void *_) {
 	}
 	import_mesh_no_scale = false;
 
+	rig_adopt_skins();
+
 	if (string_equals(g_context->paint_object->base->name, "")) {
 		g_context->paint_object->base->name = "Object";
 	}
@@ -284,7 +286,6 @@ void import_mesh_make_mesh(raw_mesh_t *mesh) {
 
 	mesh_data_t *md    = mesh_data_create(raw);
 	md->_->skin_blob   = mesh->blob;
-	md->_->skin_frame  = -1;
 	md->_->owns_arrays = true;
 
 	g_context->paint_object = context_main_object();
@@ -354,11 +355,12 @@ void import_mesh_add_mesh(raw_mesh_t *mesh) {
 
 	mesh_data_t *md    = mesh_data_create(raw);
 	md->_->skin_blob   = mesh->blob;
-	md->_->skin_frame  = -1;
 	md->_->owns_arrays = true;
 
 	object_t      *parent = import_mesh_append ? NULL : g_context->paint_object->base;
-	mesh_object_t *object = scene_add_mesh_object(md, g_context->paint_object->material, parent);
+	shader_data_t *mat =
+	    import_mesh_append && g_project->_->materials->length > 0 ? g_project->_->materials->buffer[0]->data : g_context->paint_object->material;
+	mesh_object_t *object = scene_add_mesh_object(md, mat, parent);
 	object->base->name    = mesh->name;
 
 	// Ensure unique names
@@ -372,6 +374,10 @@ void import_mesh_add_mesh(raw_mesh_t *mesh) {
 	tab_stages_add_object(object->base->name);
 	if (import_mesh_append && import_mesh_appended == NULL) {
 		import_mesh_appended = object;
+	}
+	if (import_mesh_append && g_config->tools == TOOLS_OBJECT && g_project->_->materials->length > 0 && md->index_array->length > 0) {
+		tab_meshes_set_override_data(object, 0, tab_meshes_find_override_data(0));
+		g_project->mesh_materials = i32_array_create(0);
 	}
 
 	g_context->ddirty = 4;

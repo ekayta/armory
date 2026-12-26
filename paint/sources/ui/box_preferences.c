@@ -18,12 +18,24 @@ char            *box_preferences_new_plugin     = "new_plugin";
 void box_preferences_set_scale() {
 	f32 scale = g_config->window_scale;
 	ui_set_scale(scale);
-	ui_header_h = math_floor(ui_header_default_h * scale);
-	ui_dock_set_size(DOCK_ROLE_STATUS, math_floor(ui_statusbar_default_h * scale));
+	ui_header_h  = math_floor(ui_header_default_h * scale);
 	ui_menubar_w = math_floor(ui_menubar_default_w * scale);
 	ui_base_set_icon_scale();
-	ui_dock_set_size(DOCK_ROLE_SIDEBAR, math_floor(ui_base_sidebar_default_w(g_config->large_asset_previews) * scale));
 	base_resize();
+}
+
+static void box_preferences_label(char *title) {
+	i32 _TEXT_COL     = g_theme->TEXT_COL;
+	g_theme->TEXT_COL = color_set_ab(g_theme->TEXT_COL, 165);
+	ui_text(title, UI_ALIGN_LEFT, 0x00000000);
+	g_theme->TEXT_COL = _TEXT_COL;
+}
+
+static void box_preferences_section(char *title) {
+	ui_separator(8, false);
+	box_preferences_label(title);
+	ui_separator(2, true);
+	ui_separator(4, false);
 }
 
 // ██╗███╗   ██╗████████╗███████╗██████╗ ███████╗ █████╗  ██████╗███████╗
@@ -82,6 +94,10 @@ void box_preferences_interface_tab_restore_menu() {
 }
 
 void box_preferences_interface_tab() {
+	box_preferences_section(tr("Display"));
+
+	ui_row2();
+
 	if (box_preferences_locales == NULL) {
 		box_preferences_locales = translator_get_supported_locales();
 	}
@@ -110,24 +126,20 @@ void box_preferences_interface_tab() {
 		if (box_preferences_scale > 4.0) {
 			box_preferences_scale = 4.0;
 		}
+		f32 old_scale          = g_config->window_scale;
 		g_config->window_scale = box_preferences_scale;
+		f32 scale              = g_config->window_scale;
+		f32 status_h           = ui_dock_get_size(DOCK_ROLE_STATUS);
+		ui_dock_set_size(DOCK_ROLE_STATUS, status_h <= ui_statusbar_default_h * old_scale ? math_floor(ui_statusbar_default_h * scale)
+		                                                                                  : ui_dock_status_expanded_h(g_config->large_asset_previews));
+		ui_dock_set_size(DOCK_ROLE_SIDEBAR, math_floor(ui_base_sidebar_default_w(g_config->large_asset_previews) * scale));
 		box_preferences_set_scale();
 	}
 	if (scale_changed) {
 		g_context->hscale_was_changed = true;
 	}
 
-	ui_slider_int(&g_config->node_value_decimals, tr("Node Value Decimals"), 0, 3, true, true, UI_ALIGN_RIGHT, true);
-	if (g_config->node_value_decimals < 0) {
-		g_config->node_value_decimals = 0;
-	}
-	if (g_config->node_value_decimals > 3) {
-		g_config->node_value_decimals = 3;
-	}
-	if (ui_item_changed()) {
-		ui_nodes_value_decimals = g_config->node_value_decimals;
-		ui_nodes_hwnd->redraws  = 2;
-	}
+	ui_row2();
 
 	ui_check(&g_config->large_asset_previews, tr("Large Asset Previews"), "");
 	if (ui_item_changed()) {
@@ -150,10 +162,43 @@ void box_preferences_interface_tab() {
 		base_redraw_ui();
 	}
 
+	ui_check(&g_config->show_asset_names, tr("Show Asset Names"), "");
+	if (ui_item_changed()) {
+		base_redraw_ui();
+	}
+
+	ui_row2();
+
 	ui_check(&g_config->tooltips, tr("Tooltips"), "");
 	if (ui_item_changed()) {
 		ui_tooltips = g_config->tooltips;
 		base_redraw_ui();
+	}
+
+	ui_check(&g_config->touch_ui, tr("Touch UI"), "");
+	if (ui_item_changed()) {
+		ui_touch_control = g_config->touch_ui;
+		config_load_theme(g_config->theme, true);
+		ui_dock_set_size(DOCK_ROLE_SIDEBAR, math_floor(ui_base_sidebar_default_w(g_config->large_asset_previews) * g_config->window_scale));
+		box_preferences_set_scale();
+		base_redraw_ui();
+		g_context->hscale_was_changed = true;
+	}
+
+	box_preferences_section(tr("Nodes"));
+
+	ui_row2();
+
+	ui_slider_int(&g_config->node_value_decimals, tr("Node Value Decimals"), 0, 3, true, true, UI_ALIGN_RIGHT, true);
+	if (g_config->node_value_decimals < 0) {
+		g_config->node_value_decimals = 0;
+	}
+	if (g_config->node_value_decimals > 3) {
+		g_config->node_value_decimals = 3;
+	}
+	if (ui_item_changed()) {
+		ui_nodes_value_decimals = g_config->node_value_decimals;
+		ui_nodes_hwnd->redraws  = 2;
 	}
 
 	ui_check(&g_config->node_previews, tr("Node Previews"), "");
@@ -176,28 +221,7 @@ void box_preferences_interface_tab() {
 		ui_tooltip(tr("Show node preview on each node by default"));
 	}
 
-	ui_check(&g_config->wrap_mouse, tr("Wrap Mouse"), "");
-	if (g_ui->is_hovered) {
-		ui_tooltip(tr("Wrap mouse around view boundaries during camera control"));
-	}
-
-	g_ui->changed = false;
-	ui_check(&g_config->show_asset_names, tr("Show Asset Names"), "");
-	if (g_ui->changed) {
-		base_redraw_ui();
-	}
-
-	g_ui->changed = false;
-	ui_check(&g_config->touch_ui, tr("Touch UI"), "");
-	if (g_ui->changed) {
-		ui_touch_control = g_config->touch_ui;
-		config_load_theme(g_config->theme, true);
-		box_preferences_set_scale();
-		base_redraw_ui();
-		g_context->hscale_was_changed = true;
-	}
-
-	ui_check(&g_config->splash_screen, tr("Splash Screen"), "");
+	ui_row2();
 
 	ui_check(&g_config->grid_snap, tr("Grid Snap"), "");
 	ui_nodes_grid_snap = g_config->grid_snap;
@@ -206,6 +230,21 @@ void box_preferences_interface_tab() {
 	if (g_ui->is_hovered) {
 		ui_tooltip(tr("Run script nodes when opening a project without asking"));
 	}
+
+	box_preferences_section(tr("General"));
+
+	ui_row2();
+
+	ui_check(&g_config->native_file_dialog, tr("Native File Dialog"), "");
+
+	ui_check(&g_config->wrap_mouse, tr("Wrap Mouse"), "");
+	if (g_ui->is_hovered) {
+		ui_tooltip(tr("Wrap mouse around view boundaries during camera control"));
+	}
+
+	ui_row2();
+
+	ui_check(&g_config->splash_screen, tr("Splash Screen"), "");
 
 	ui_check(&g_config->experimental, tr("Experimental Features"), "");
 
@@ -546,7 +585,7 @@ void box_preferences_camera_tab() {
 // ╚═╝     ╚══════╝╚═╝  ╚═══╝
 
 void box_preferences_pen_tab() {
-	ui_text(tr("Pressure controls"), UI_ALIGN_LEFT, 0x00000000);
+	box_preferences_label(tr("Pressure controls"));
 
 	ui_slider(&g_config->pressure_sensitivity, tr("Sensitivity"), 0.0, 10.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
 	ui_check(&g_config->pressure_radius, tr("Brush Radius"), "");
@@ -584,22 +623,6 @@ void box_preferences_lut_picked(char *path) {
 // ╚██╗ ██╔╝██║██╔══╝  ██║███╗██║██╔═══╝ ██║   ██║██╔══██╗   ██║
 //  ╚████╔╝ ██║███████╗╚███╔███╔╝██║     ╚██████╔╝██║  ██║   ██║
 //   ╚═══╝  ╚═╝╚══════╝ ╚══╝╚══╝ ╚═╝      ╚═════╝ ╚═╝  ╚═╝   ╚═╝
-
-static void box_preferences_fog_color_menu() {
-	g_ui->changed = false;
-	ui_color_wheel(&render_path_raytrace_fog_color, &_box_preferences_color_state, false, -1, 11 * g_theme->ELEMENT_H * UI_SCALE(), true, NULL, NULL);
-	if (g_ui->changed) {
-		ui_menu_keep_open = true;
-		g_context->ddirty = 2;
-	}
-}
-
-static void box_preferences_section(char *title) {
-	ui_separator(8, false);
-	ui_text(title, UI_ALIGN_LEFT, 0x00000000);
-	ui_separator(2, true);
-	ui_separator(4, false);
-}
 
 void box_preferences_viewport_tab() {
 	box_preferences_section(tr("Display"));
@@ -647,21 +670,6 @@ void box_preferences_viewport_tab() {
 
 	box_preferences_section(tr("Path Tracer"));
 
-	ui_row2();
-
-	string_array_t *pathtrace_mode_combo = any_array_create_from_raw_tmp(
-	    (void *[]){
-	        tr("Fast"),
-	        tr("Full"),
-	    },
-	    2);
-	ui_combo(&g_config->pathtrace_mode, pathtrace_mode_combo, tr("Mode"), true, UI_ALIGN_LEFT, true);
-	if (ui_item_changed()) {
-		render_path_raytrace_ready       = false;
-		render_path_raytrace_init_shader = true;
-		g_context->ddirty                = 2;
-	}
-
 	ui_slider_int(&g_config->pathtrace_frames, tr("Frames"), 1, 128, false, true, UI_ALIGN_RIGHT, true);
 	if (g_config->pathtrace_frames < 1) {
 		g_config->pathtrace_frames = 1;
@@ -670,21 +678,6 @@ void box_preferences_viewport_tab() {
 		// Samples repeat after 128 frames
 		g_config->pathtrace_frames = 128;
 	}
-	if (ui_item_changed()) {
-		g_context->ddirty = 2;
-	}
-
-	ui_row(f32_array_create_from_raw_tmp((f32[]){0.5, 0.35, 0.15}, 3));
-	ui_slider(&render_path_raytrace_fog_density, tr("Fog"), 0.0, 1.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
-	if (ui_item_changed()) {
-		g_context->ddirty = 2;
-	}
-	ui_text(tr("Fog Color"), UI_ALIGN_RIGHT, 0x00000000);
-	if (ui_swatch(render_path_raytrace_fog_color) == UI_STATE_RELEASED && !ui_menu_show) {
-		ui_menu_draw(&box_preferences_fog_color_menu, -1, -1);
-	}
-
-	ui_slider(&render_path_raytrace_dof, tr("Depth of Field"), 0.0, 1.0, true, 100.0, true, UI_ALIGN_RIGHT, true);
 	if (ui_item_changed()) {
 		g_context->ddirty = 2;
 	}
@@ -873,7 +866,7 @@ void box_preferences_neural_tab() {
 	ui_combo(&neural_res, neural_res_combo, tr("Resolution"), true, UI_ALIGN_LEFT, true);
 	g_config->neural_res = neural_res == 2 ? 2048 : (neural_res == 1 ? 1024 : 512);
 
-	ui_text(tr("Models"), UI_ALIGN_LEFT, 0x00000000);
+	box_preferences_label(tr("Models"));
 
 	if (neural_node_models == NULL) {
 		neural_node_models_init();
@@ -897,7 +890,7 @@ void box_preferences_neural_tab() {
 	}
 
 	if (g_config->console_model == 0) {
-		ui_text(tr("All processing is done locally on device"), UI_ALIGN_LEFT, 0x00000000);
+		box_preferences_label(tr("All processing is done locally on device"));
 	}
 }
 

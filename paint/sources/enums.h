@@ -202,9 +202,12 @@ typedef enum {
 } texture_ldr_format_t;
 
 typedef enum {
-	MESH_FORMAT_OBJ = 0,
-	MESH_FORMAT_ARM = 1,
-	MESH_FORMAT_GLB = 2,
+	MESH_FORMAT_OBJ      = 0,
+	MESH_FORMAT_ARM      = 1,
+	MESH_FORMAT_ABC      = 2,
+	MESH_FORMAT_VDB      = 3,
+	MESH_FORMAT_FLIPBOOK = 4,
+	MESH_FORMAT_GLB      = 5,
 } mesh_format_t;
 
 typedef enum {
@@ -599,5 +602,6 @@ typedef enum {
 	HISTORY_ACTION_REPLACE_SWATCHES,
 	HISTORY_ACTION_EDIT_SWATCH,
 	HISTORY_ACTION_OBJECT_TRANSFORM,
+	HISTORY_ACTION_OBJECT_SELECT,
 	HISTORY_ACTION_EDIT_MESH,
 } history_action_t;

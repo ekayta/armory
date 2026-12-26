@@ -112,7 +112,6 @@ void config_save() {
 	json_encode_i32("camera_controls", g_config->camera_controls);
 	json_encode_string("server", g_config->server);
 	json_encode_i32("viewport_mode", g_config->viewport_mode);
-	json_encode_i32("pathtrace_mode", g_config->pathtrace_mode);
 	json_encode_i32("pathtrace_frames", g_config->pathtrace_frames);
 	json_encode_bool("pressure_radius", g_config->pressure_radius);
 	json_encode_f32("pressure_sensitivity", g_config->pressure_sensitivity);
@@ -141,6 +140,7 @@ void config_save() {
 	json_encode_bool("large_asset_previews", g_config->large_asset_previews);
 	json_encode_bool("tooltips", g_config->tooltips);
 	json_encode_i32("node_value_decimals", g_config->node_value_decimals);
+	json_encode_bool("native_file_dialog", g_config->native_file_dialog);
 	char *config_json = json_encode_end();
 
 	buffer_t *buffer = sys_string_to_buffer(config_json);
@@ -274,7 +274,6 @@ config_t *config_create_default() {
 	c->mesh_params      = false;
 	c->dilate_radius    = 2;
 	c->blender          = "";
-	c->pathtrace_mode   = PATHTRACE_MODE_FAST;
 	c->pathtrace_frames = 8;
 	c->grid_snap        = false;
 	c->view2d_grid_show = false;
@@ -293,11 +292,15 @@ config_t *config_create_default() {
 #else
 	c->auto_run_scripts = true;
 #endif
-	c->experimental  = false;
-	c->neural_res    = 512;
-	c->console_model = CONSOLE_MODEL_QWEN;
-	c->tools         = TOOLS_PAINT;
+	c->experimental        = false;
+	c->neural_res          = 512;
+	c->console_model       = CONSOLE_MODEL_QWEN;
+	c->tools               = TOOLS_PAINT;
 	c->node_value_decimals = 0;
+	c->native_file_dialog  = true;
+	if (config_on_create_default != NULL) {
+		config_on_create_default(c);
+	}
 	return c;
 }
 
@@ -309,10 +312,10 @@ void config_init() {
 		g_config->sha = string_copy(config_get_sha());
 	}
 
-	ui_touch_control = g_config->touch_ui;
-	ui_tooltips      = g_config->tooltips;
+	ui_touch_control        = g_config->touch_ui;
+	ui_tooltips             = g_config->tooltips;
 	ui_nodes_value_decimals = g_config->node_value_decimals;
-	ui_touch_speed   = 1.0;
+	ui_touch_speed          = 1.0;
 #if defined(IRON_ANDROID) || defined(IRON_IOS)
 	if (sys_display_ppi() > 400) {
 		ui_touch_speed = 0.5;
@@ -373,7 +376,6 @@ config_t *config_from_map_to_config(any_map_t *old) {
 	c->camera_controls       = armpack_map_get_i32(old, "camera_controls");
 	c->server                = string_copy(any_map_get(old, "server"));
 	c->viewport_mode         = armpack_map_get_i32(old, "viewport_mode");
-	c->pathtrace_mode        = armpack_map_get_i32(old, "pathtrace_mode");
 	c->pathtrace_frames      = armpack_map_get_i32(old, "pathtrace_frames");
 	c->pressure_radius       = armpack_map_get_i32(old, "pressure_radius") > 0;
 	c->pressure_sensitivity  = armpack_map_get_f32(old, "pressure_sensitivity");
@@ -402,13 +404,25 @@ config_t *config_from_map_to_config(any_map_t *old) {
 	c->large_asset_previews  = armpack_map_get_i32(old, "large_asset_previews") > 0;
 	c->tooltips              = armpack_map_get_i32(old, "tooltips") > 0;
 	c->node_value_decimals   = armpack_map_get_i32(old, "node_value_decimals");
+	c->native_file_dialog    = armpack_map_get_i32(old, "native_file_dialog") > 0;
 	return c;
+}
+
+config_t *config_from_version_6(any_map_t *old) {
+	// pathtrace_mode removed
+	return config_from_map_to_config(old);
+}
+
+config_t *config_from_version_5(any_map_t *old) {
+	config_t *def = config_create_default();
+	armpack_map_set_i32(old, "native_file_dialog", def->native_file_dialog);
+	return config_from_version_6(old);
 }
 
 config_t *config_from_version_4(any_map_t *old) {
 	config_t *def = config_create_default();
 	armpack_map_set_i32(old, "node_value_decimals", def->node_value_decimals);
-	return config_from_map_to_config(old);
+	return config_from_version_5(old);
 }
 
 config_t *config_from_version_3(any_map_t *old) {
@@ -435,7 +449,6 @@ config_t *config_from_version_1(any_map_t *old) {
 	any_map_set(old, "layout_tabs", def->layout_tabs);
 	armpack_map_set_f32(old, "rp_vignette", def->rp_vignette);
 	armpack_map_set_i32(old, "viewport_mode", def->viewport_mode);
-	armpack_map_set_i32(old, "pathtrace_mode", def->pathtrace_mode);
 	return config_from_version_2(old);
 }
 
@@ -448,10 +461,7 @@ static bool config_is_version(char *s, char *version) {
 
 config_t *config_from_old(char *s) {
 	config_t *(*fns[])(any_map_t *) = {
-	    config_from_version_1,
-	    config_from_version_2,
-	    config_from_version_3,
-	    config_from_version_4,
+	    config_from_version_1, config_from_version_2, config_from_version_3, config_from_version_4, config_from_version_5, config_from_version_6,
 	};
 	for (i32 v = sizeof(fns) / sizeof(fns[0]) - 1; v >= 0; --v) {
 		if (config_is_version(s, i32_to_string(v + 1))) {
@@ -516,7 +526,7 @@ iron_window_options_t *config_get_options() {
 void config_restore() {
 	config_loaded = false;
 	config_init();
-	ui_dock_reset();
+	ui_dock_load();
 	translator_load_translations(g_config->locale);
 	config_apply();
 	config_load_theme(g_config->theme, true);
@@ -536,12 +546,15 @@ void config_import_from(config_t *from) {
 }
 
 void config_apply() {
+	if (g_config->viewport_mode == VIEWPORT_MODE_PATH_TRACE && !gpu_raytrace_supported()) {
+		g_config->viewport_mode = VIEWPORT_MODE_LIT;
+	}
 	config_save();
-	ui_tooltips            = g_config->tooltips;
+	ui_tooltips             = g_config->tooltips;
 	ui_nodes_value_decimals = g_config->node_value_decimals;
-	g_context->ddirty      = 2;
-	gpu_texture_t *current = _draw_current;
-	bool           in_use  = gpu_in_use;
+	g_context->ddirty       = 2;
+	gpu_texture_t *current  = _draw_current;
+	bool           in_use   = gpu_in_use;
 	if (in_use)
 		draw_end();
 	render_path_base_apply_config();
@@ -638,7 +651,3 @@ bool config_is_iphone() {
 	return sys_display_ppi() > 330;
 }
 #endif
-
-bool config_is_raytrace_fast() {
-	return g_config->pathtrace_mode == PATHTRACE_MODE_FAST;
-}

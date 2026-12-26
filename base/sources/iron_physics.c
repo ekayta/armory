@@ -107,25 +107,26 @@ typedef struct {
 	int    active;
 } terrain_t;
 
-static sphere_t      *spheres;
-static box_t         *boxes;
-static int            sphere_count;
-static int            box_count;
-static int            sphere_cap;
-static int            box_cap;
-static physics_pair_t null_pair;
-static mesh_t        *meshes;
-static field_t       *fields;
-static int            field_count;
-static int            field_cap;
-static int            collider_version;
-static int            mesh_count;
-static int            mesh_cap;
-static terrain_t      terrain;
-static aabb_t         root_bounds        = {{-10, -10, -10}, {10, 10, 10}};
-static float          physics_bounciness = 0.0f;
-static float          physics_friction   = 0.01f;
-static vec4_t         physics_gravity    = {0.0f, 0.0f, GRAVITY};
+static sphere_t        *spheres;
+static box_t           *boxes;
+static int              sphere_count;
+static int              box_count;
+static int              sphere_cap;
+static int              box_cap;
+static physics_pair_t   null_pair;
+static mesh_t          *meshes;
+static field_t         *fields;
+static int              field_count;
+static int              field_cap;
+static int              collider_version;
+static int              mesh_count;
+static int              mesh_cap;
+static terrain_t        terrain;
+static physics_ocean_t *active_ocean       = NULL;
+static aabb_t           root_bounds        = {{-10, -10, -10}, {10, 10, 10}};
+static float            physics_bounciness = 0.0f;
+static float            physics_friction   = 0.01f;
+static vec4_t           physics_gravity    = {0.0f, 0.0f, GRAVITY};
 
 static inline aabb_t merge_aabbs(aabb_t a, aabb_t b) {
 	return (aabb_t){.min = {fminf(a.min.x, b.min.x), fminf(a.min.y, b.min.y), fminf(a.min.z, b.min.z)},
@@ -1141,6 +1142,219 @@ void physics_world_create() {
 void physics_world_destroy() {
 	mesh_clear();
 	terrain_clear();
+	active_ocean = NULL;
+}
+
+void physics_set_ocean(physics_ocean_t *o) {
+	active_ocean = o;
+}
+
+physics_ocean_t *physics_get_ocean(void) {
+	return active_ocean;
+}
+
+// Vertical downward hit against static mesh BVH for ocean shoreline / obstacle depth
+static void bvh_highest_z(bvh_node_t *node, float x, float y, float max_z, float *best_z, int *hit) {
+	if (node == NULL || x < node->bounds.min.x || x > node->bounds.max.x || y < node->bounds.min.y || y > node->bounds.max.y || node->bounds.max.z < *best_z) {
+		return;
+	}
+	if (!node->is_leaf) {
+		bvh_highest_z(node->left, x, y, max_z, best_z, hit);
+		bvh_highest_z(node->right, x, y, max_z, best_z, hit);
+		return;
+	}
+	for (int i = 0; i < node->num_tris; i++) {
+		triangle_t *t = &node->triangles[i];
+		float       d = (t->v1.y - t->v2.y) * (t->v0.x - t->v2.x) + (t->v2.x - t->v1.x) * (t->v0.y - t->v2.y);
+		if (fabsf(d) < 1e-12f) {
+			continue;
+		}
+		float u = ((t->v1.y - t->v2.y) * (x - t->v2.x) + (t->v2.x - t->v1.x) * (y - t->v2.y)) / d;
+		float v = ((t->v2.y - t->v0.y) * (x - t->v2.x) + (t->v0.x - t->v2.x) * (y - t->v2.y)) / d;
+		float w = 1.0f - u - v;
+		if (u < 0.0f || v < 0.0f || w < 0.0f) {
+			continue;
+		}
+		float z = u * t->v0.z + v * t->v1.z + w * t->v2.z;
+		if (z <= max_z && z > *best_z) {
+			*best_z = z;
+			*hit    = 1;
+		}
+	}
+}
+
+int physics_static_depth(float x, float y, float base_z, float *out_depth) {
+	float  best_z = -FLT_MAX;
+	int    hit    = 0;
+	float  ground;
+	vec4_t normal;
+	if (terrain_sample(x, y, &ground, &normal)) {
+		best_z = ground;
+		hit    = 1;
+	}
+	for (int m = 0; m < mesh_count; m++) {
+		if (meshes[m].active && meshes[m].root != NULL) {
+			bvh_highest_z(meshes[m].root, x, y, base_z + 10.0f, &best_z, &hit);
+		}
+	}
+	if (!hit) {
+		return 0;
+	}
+	*out_depth = base_z - best_z;
+	return 1;
+}
+
+int physics_collect_ocean_bodies(float *out_rows, int max_bodies) {
+	memset(out_rows, 0, sizeof(float) * 16 * max_bodies);
+	int count = 0;
+	int s     = max_bodies * 4;
+	for (int i = 0; i < sphere_count && count < max_bodies; i++) {
+		sphere_t *sp = &spheres[i];
+		if (!sp->active) {
+			continue;
+		}
+		int    b  = count++;
+		float *r0 = &out_rows[0 * s + b * 4];
+		float *r1 = &out_rows[1 * s + b * 4];
+		float *r2 = &out_rows[2 * s + b * 4];
+		float *r3 = &out_rows[3 * s + b * 4];
+		r0[0]     = sp->position.x;
+		r0[1]     = sp->position.y;
+		r0[2]     = sp->position.z;
+		r0[3]     = 0.0f; // Sphere
+		r1[0]     = sp->radius;
+		r1[1]     = sp->radius;
+		r1[2]     = sp->radius;
+		r2[3]     = 1.0f;
+		r3[0]     = sp->velocity.x;
+		r3[1]     = sp->velocity.y;
+		r3[2]     = sp->velocity.z;
+		r3[3]     = vec4_len(sp->velocity);
+	}
+	for (int i = 0; i < box_count && count < max_bodies; i++) {
+		box_t *bx = &boxes[i];
+		if (!bx->active) {
+			continue;
+		}
+		int    b  = count++;
+		float *r0 = &out_rows[0 * s + b * 4];
+		float *r1 = &out_rows[1 * s + b * 4];
+		float *r2 = &out_rows[2 * s + b * 4];
+		float *r3 = &out_rows[3 * s + b * 4];
+		r0[0]     = bx->position.x;
+		r0[1]     = bx->position.y;
+		r0[2]     = bx->position.z;
+		r0[3]     = 1.0f; // Oriented box
+		r1[0]     = bx->half.x;
+		r1[1]     = bx->half.y;
+		r1[2]     = bx->half.z;
+		r2[0]     = bx->rotation.x;
+		r2[1]     = bx->rotation.y;
+		r2[2]     = bx->rotation.z;
+		r2[3]     = bx->rotation.w;
+		r3[0]     = bx->velocity.x;
+		r3[1]     = bx->velocity.y;
+		r3[2]     = bx->velocity.z;
+		r3[3]     = vec4_len(bx->velocity);
+	}
+	return count;
+}
+
+// Substepped Archimedes buoyancy + hydrodynamic drag + wave torque for rigid bodies
+static void ocean_apply_buoyancy(physics_ocean_t *o, float h) {
+	if (o == NULL || o->buoyancy <= 0.0f) {
+		return;
+	}
+	vec4_t up_g = vec4_mult(physics_gravity, -1.0f);
+	float  rho  = o->buoyancy;
+
+	for (int i = 0; i < sphere_count; i++) {
+		sphere_t *s = &spheres[i];
+		if (!s->active || s->mass <= 0.0f) {
+			continue;
+		}
+		vec4_t disp, wvel;
+		if (!physics_ocean_sample(o, s->position.x, s->position.y, &disp, &wvel)) {
+			continue;
+		}
+		float surf = o->base_z + disp.z;
+		float d    = surf - (s->position.z - s->radius);
+		if (d <= 0.0f) {
+			continue;
+		}
+		sphere_wake(s);
+		if (d > 2.0f * s->radius) {
+			d = 2.0f * s->radius;
+		}
+		// Exact submerged spherical cap volume
+		float  v_sub = (3.14159265f / 3.0f) * d * d * (3.0f * s->radius - d);
+		float  v_tot = (4.0f / 3.0f) * 3.14159265f * s->radius * s->radius * s->radius;
+		float  frac  = v_tot > 1e-8f ? v_sub / v_tot : 0.0f;
+		vec4_t buoy  = vec4_mult(up_g, (rho * v_sub / s->mass) * h);
+		s->velocity  = vec4_add(s->velocity, buoy);
+		// Implicit drag toward orbital water velocity
+		float k     = 1.0f - expf(-3.5f * frac * h);
+		s->velocity = vec4_add(s->velocity, vec4_mult(vec4_sub(wvel, s->velocity), k));
+	}
+
+	for (int i = 0; i < box_count; i++) {
+		box_t *b = &boxes[i];
+		if (!b->active || b->mass <= 0.0f) {
+			continue;
+		}
+		float vol  = 8.0f * b->half.x * b->half.y * b->half.z;
+		float v_oc = vol * 0.125f;
+		float r_oc = powf(fmaxf(v_oc, 1e-8f), 1.0f / 3.0f) * 0.5f;
+		if (r_oc < 0.01f) {
+			r_oc = 0.01f;
+		}
+		rigid_t r         = rigid_box(b);
+		float   sub_total = 0.0f;
+
+		for (int c = 0; c < 8; c++) {
+			vec4_t loc = {(c & 1) ? 0.5f * b->half.x : -0.5f * b->half.x, (c & 2) ? 0.5f * b->half.y : -0.5f * b->half.y,
+			              (c & 4) ? 0.5f * b->half.z : -0.5f * b->half.z};
+			vec4_t p   = vec4_add(b->position, vec4_apply_quat(loc, b->rotation));
+			vec4_t disp, wvel;
+			if (!physics_ocean_sample(o, p.x, p.y, &disp, &wvel)) {
+				continue;
+			}
+			float surf = o->base_z + disp.z;
+			float frac = (surf - (p.z - r_oc)) / (2.0f * r_oc);
+			if (frac <= 0.0f) {
+				continue;
+			}
+			if (frac > 1.0f) {
+				frac = 1.0f;
+			}
+			if (b->sleeping) {
+				b->sleeping    = 0;
+				b->sleep_timer = 0.0f;
+				r              = rigid_box(b);
+			}
+			sub_total += frac * 0.125f;
+			vec4_t arm = vec4_sub(p, b->position);
+			// Archimedes upward buoyancy at submerged octant center -> natural pitch & roll torque
+			vec4_t j_buoy = vec4_mult(up_g, rho * v_oc * frac * h);
+			apply_impulse(r, arm, j_buoy);
+
+			// Point hydrodynamic drag capped by effective mass so light bodies stay rock-solid
+			vec4_t v_rel = vec4_sub(wvel, rigid_velocity_at(r, p));
+			float  vlen  = vec4_len(v_rel);
+			if (vlen > 1e-5f) {
+				vec4_t dir  = vec4_mult(v_rel, 1.0f / vlen);
+				float  give = rigid_give(r, p, dir);
+				if (give > 1e-8f) {
+					float k = (1.0f - expf(-3.5f * frac * h)) * 0.25f;
+					apply_impulse(r, arm, vec4_mult(v_rel, k / give));
+				}
+			}
+		}
+		if (sub_total > 0.0f) {
+			float ad   = expf(-3.0f * sub_total * h);
+			b->angular = vec4_mult(b->angular, ad);
+		}
+	}
 }
 
 // Contacts of the predicted poses
@@ -1198,6 +1412,11 @@ void physics_world_step(float dt) {
 	contact_h = h;
 	pairs_clear();
 	for (int step = 0; step < SUBSTEPS; step++) {
+		// Ocean buoyancy & wave drag
+		if (active_ocean != NULL) {
+			ocean_apply_buoyancy(active_ocean, h);
+		}
+
 		// Predict
 		for (int i = 0; i < sphere_count; i++) {
 			sphere_t *s = &spheres[i];
@@ -2107,6 +2326,140 @@ int physics_collide_point(vec4_t *pos, float radius, physics_hit_t *out) {
 		*out = (physics_hit_t){v, body};
 	}
 	return hit;
+}
+
+// Packs active spheres and boxes into 20-float rows for GPU solvers:
+// pos3, type(0=sphere,1=box), half3, inv_mass, quat4, vel3, bacc_idx, angvel3, pad
+int physics_collect_rigid_bodies(float *out_rows, void **out_bodies, int max_bodies) {
+	int count = 0;
+	for (int i = 0; i < sphere_count && count < max_bodies; i++) {
+		sphere_t *s = &spheres[i];
+		if (!s->active) {
+			continue;
+		}
+		float *r = &out_rows[count * 20];
+		memset(r, 0, sizeof(float) * 20);
+		r[0]  = s->position.x;
+		r[1]  = s->position.y;
+		r[2]  = s->position.z;
+		r[3]  = 0.0f;
+		r[4]  = s->radius;
+		r[5]  = s->radius;
+		r[6]  = s->radius;
+		r[7]  = s->mass > 0.0f ? 1.0f / s->mass : 0.0f;
+		r[11] = 1.0f;
+		r[12] = s->velocity.x;
+		r[13] = s->velocity.y;
+		r[14] = s->velocity.z;
+		r[15] = s->mass > 0.0f ? (float)count : -1.0f;
+		if (out_bodies != NULL) {
+			out_bodies[count] = s->mass > 0.0f ? (void *)(uintptr_t)(i | SPHERE_TAG) : NULL;
+		}
+		count++;
+	}
+	for (int i = 0; i < box_count && count < max_bodies; i++) {
+		box_t *b = &boxes[i];
+		if (!b->active) {
+			continue;
+		}
+		float *r = &out_rows[count * 20];
+		memset(r, 0, sizeof(float) * 20);
+		r[0]  = b->position.x;
+		r[1]  = b->position.y;
+		r[2]  = b->position.z;
+		r[3]  = 1.0f;
+		r[4]  = b->half.x;
+		r[5]  = b->half.y;
+		r[6]  = b->half.z;
+		r[7]  = b->mass > 0.0f ? 1.0f / b->mass : 0.0f;
+		r[8]  = b->rotation.x;
+		r[9]  = b->rotation.y;
+		r[10] = b->rotation.z;
+		r[11] = b->rotation.w;
+		r[12] = b->velocity.x;
+		r[13] = b->velocity.y;
+		r[14] = b->velocity.z;
+		r[15] = b->mass > 0.0f ? (float)count : -1.0f;
+		r[16] = b->angular.x;
+		r[17] = b->angular.y;
+		r[18] = b->angular.z;
+		if (out_bodies != NULL) {
+			out_bodies[count] = b->mass > 0.0f ? (void *)(uintptr_t)(i | BOX_TAG) : NULL;
+		}
+		count++;
+	}
+	return count;
+}
+
+// Packs active wind and attractor fields into 8-float rows: pos3, is_wind, dir3, strength
+int physics_collect_fields(float *out_rows, int max_fields) {
+	int count = 0;
+	for (int i = 0; i < field_count && count < max_fields; i++) {
+		if (!fields[i].active || fields[i].strength == 0.0f) {
+			continue;
+		}
+		float *r = &out_rows[count * 8];
+		r[0]     = fields[i].position.x;
+		r[1]     = fields[i].position.y;
+		r[2]     = fields[i].position.z;
+		r[3]     = fields[i].wind ? 1.0f : 0.0f;
+		r[4]     = fields[i].dir.x;
+		r[5]     = fields[i].dir.y;
+		r[6]     = fields[i].dir.z;
+		r[7]     = fields[i].strength;
+		count++;
+	}
+	return count;
+}
+
+int physics_has_static_surface(void *ignore_body) {
+	if (terrain.active) {
+		return 1;
+	}
+	int ignore_slot = (ignore_body != NULL && (((uintptr_t)ignore_body & MESH_TAG) != 0)) ? body_slot(ignore_body) : -1;
+	for (int m = 0; m < mesh_count; m++) {
+		if (m != ignore_slot && meshes[m].active && meshes[m].root != NULL) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void foreach_bvh_tri(bvh_node_t *n, void (*cb)(const float a[3], const float b[3], const float c[3], void *ctx), void *ctx) {
+	if (n == NULL) {
+		return;
+	}
+	if (n->is_leaf) {
+		for (int i = 0; i < n->num_tris; i++) {
+			const triangle_t *t    = &n->triangles[i];
+			float             a[3] = {t->v0.x, t->v0.y, t->v0.z};
+			float             b[3] = {t->v1.x, t->v1.y, t->v1.z};
+			float             c[3] = {t->v2.x, t->v2.y, t->v2.z};
+			cb(a, b, c, ctx);
+		}
+	}
+	else {
+		foreach_bvh_tri(n->left, cb, ctx);
+		foreach_bvh_tri(n->right, cb, ctx);
+	}
+}
+
+void physics_foreach_static_tri(void *ignore_body, void (*cb)(const float a[3], const float b[3], const float c[3], void *ctx), void *ctx) {
+	if (cb == NULL) {
+		return;
+	}
+	int ignore_slot = (ignore_body != NULL && (((uintptr_t)ignore_body & MESH_TAG) != 0)) ? body_slot(ignore_body) : -1;
+	for (int m = 0; m < mesh_count; m++) {
+		if (m == ignore_slot || !meshes[m].active || meshes[m].root == NULL) {
+			continue;
+		}
+		foreach_bvh_tri(meshes[m].root, cb, ctx);
+	}
+}
+
+int physics_sample_terrain_z(float x, float y, float *out_z) {
+	vec4_t normal;
+	return terrain_sample(x, y, out_z, &normal);
 }
 
 #endif
